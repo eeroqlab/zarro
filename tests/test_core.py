@@ -23,6 +23,7 @@ from zarro.core import (
     ExperimentID,
     ReadoutSpecs,
     StreamingWriter,
+    TrailingDim,
     WriteType,
     ZarrWriter,
     compute_sharding,
@@ -715,76 +716,127 @@ class TestReadoutSpecsValidation:
     def test_shape_list_is_tuple(self):
         assert ReadoutSpecs("x", DataKind.TRACE, shape=[3]).shape == (3,)
 
-    def test_contains_list_promoted_to_component_dim(self):
-        r = ReadoutSpecs("x", DataKind.TRACE, shape=(2,), contains=["X", "Y"])
-        assert r.trailing_dims == [{"name": "component", "values": ["X", "Y"]}]
+    def test_contains_argument_removed(self):
+        with pytest.raises(TypeError, match="contains"):
+            ReadoutSpecs("x", DataKind.TRACE, shape=(2,), contains=["X", "Y"])
 
-    def test_contains_list_on_scalar_is_not_promoted(self):
-        r = ReadoutSpecs("x", DataKind.SCALAR, contains=["a", "b"])
-        assert r.trailing_dims is None
+    def test_dict_trailing_dims_rejected(self):
+        with pytest.raises(TypeError, match="TrailingDim"):
+            ReadoutSpecs("x", DataKind.TRACE, shape=(2,), trailing_dims=[{"name": "c", "values": ["a", "b"]}])
 
-    def test_contains_string_not_promoted(self):
-        assert ReadoutSpecs("x", DataKind.TRACE, shape=(2,), contains="desc").trailing_dims is None
+    def test_trailing_dims_stored_as_list(self):
+        td = (TrailingDim("component", values=["X", "Y"]),)
+        r = ReadoutSpecs("x", DataKind.TRACE, shape=(2,), trailing_dims=td)
+        assert isinstance(r.trailing_dims, list) and r.trailing_dims[0] is td[0]
 
-    def test_explicit_trailing_dims_beat_contains(self):
-        r = ReadoutSpecs("x", DataKind.TRACE, shape=(2,), contains=["X", "Y"],
-                         trailing_dims=[{"name": "ch", "values": ["a", "b"]}])
-        assert r.trailing_dims[0]["name"] == "ch"
-
-    def test_contains_length_must_match_shape(self):
+    def test_label_count_must_match_shape(self):
         with pytest.raises(ValueError, match="expected \\(2,\\)"):
-            ReadoutSpecs("x", DataKind.TRACE, shape=(2,), contains=["X", "Y", "Z"])
+            ReadoutSpecs("x", DataKind.TRACE, shape=(2,),
+                         trailing_dims=[TrailingDim("component", values=["X", "Y", "Z"])])
 
     def test_too_many_trailing_dims_raises(self):
         with pytest.raises(ValueError, match="trailing_dims"):
             ReadoutSpecs("x", DataKind.TRACE, shape=(3,),
-                         trailing_dims=[{"name": "a"}, {"name": "b"}])
+                         trailing_dims=[TrailingDim("a"), TrailingDim("b")])
 
     def test_partial_trailing_dims_allowed(self):
-        r = ReadoutSpecs("x", DataKind.IMAGE, shape=(3, 4), trailing_dims=[{"name": "component"}])
+        r = ReadoutSpecs("x", DataKind.IMAGE, shape=(3, 4), trailing_dims=[TrailingDim("component")])
         assert len(r.trailing_dims) == 1
 
     def test_numeric_values_length_must_match(self):
         with pytest.raises(ValueError, match="expected \\(5,\\)"):
             ReadoutSpecs("x", DataKind.TRACE, shape=(5,),
-                         trailing_dims=[{"name": "freq", "values": np.arange(4.0)}])
+                         trailing_dims=[TrailingDim("freq", values=np.arange(4.0))])
 
-    def test_units_length_must_match(self):
-        with pytest.raises(ValueError, match="needs 2 units"):
+    def test_data_units_length_must_match(self):
+        with pytest.raises(ValueError, match="needs 2 data_units"):
             ReadoutSpecs("x", DataKind.TRACE, shape=(2,),
-                         trailing_dims=[{"name": "component", "values": ["a", "b"], "units": ["V"]}])
+                         trailing_dims=[TrailingDim("component", values=["a", "b"], data_units=["V"])])
 
     def test_duplicate_names_raise(self):
         with pytest.raises(ValueError, match="duplicate"):
             ReadoutSpecs("x", DataKind.IMAGE, shape=(2, 2),
-                         trailing_dims=[{"name": "a"}, {"name": "a"}])
-
-    def test_entry_without_name_raises(self):
-        with pytest.raises(ValueError, match="'name'"):
-            ReadoutSpecs("x", DataKind.TRACE, shape=(2,), trailing_dims=[{"values": ["a", "b"]}])
-
-    def test_string_ndarray_values_become_list(self):
-        r = ReadoutSpecs("x", DataKind.TRACE, shape=(2,),
-                         trailing_dims=[{"name": "c", "values": np.array(["a", "b"])}])
-        assert r.trailing_dims[0]["values"] == ["a", "b"]
-
-    def test_callers_dicts_not_mutated(self):
-        td = [{"name": "c", "values": np.array(["a", "b"]), "units": ("V", "A")}]
-        ReadoutSpecs("x", DataKind.TRACE, shape=(2,), trailing_dims=td)
-        assert isinstance(td[0]["values"], np.ndarray) and td[0]["units"] == ("V", "A")
+                         trailing_dims=[TrailingDim("a"), TrailingDim("a")])
 
     def test_schema_manifest_strips_numeric_values_keeps_labels_and_units(self):
         ctl = AxisSpecs([ControlVar("a", np.arange(2.0))])
         r = ReadoutSpecs("r", DataKind.IMAGE, shape=(2, 3), unit="V", trailing_dims=[
-            {"name": "component", "values": ["m", "p"], "units": ["dB", "deg"]},
-            {"name": "freq", "unit": "Hz", "values": np.arange(3.0)},
+            TrailingDim("component", values=["m", "p"], data_units=["dB", "deg"]),
+            TrailingDim("freq", unit="Hz", values=np.arange(3.0)),
         ])
-        m = MeasurementSchema(control=[ctl], readout=[r]).manifest["readouts"][0]
-        assert m["kind"] == "image" and m["shape"] == [2, 3] and m["unit"] == "V"
-        assert m["trailing_dims"] == [
-            {"name": "component", "values": ["m", "p"], "units": ["dB", "deg"]},
+        schema = MeasurementSchema(control=[ctl], readout=[r])
+        m = schema.manifest["readouts"][0]
+        assert m == {"name": "r", "kind": "image", "shape": [2, 3], "unit": "V", "trailing_dims": [
+            {"name": "component", "data_units": ["dB", "deg"], "values": ["m", "p"]},
             {"name": "freq", "unit": "Hz"},
-        ]
+        ]}
+        assert schema.meta["readout"]["r"]["trailing_dims"] == m["trailing_dims"]
+
+    def test_schema_meta_has_no_numeric_arrays_and_no_contains(self, tmp_path):
+        r = ReadoutSpecs("r", DataKind.TRACE, shape=(3,),
+                         trailing_dims=[TrailingDim("freq", unit="Hz", values=np.arange(3.0))])
+        schema = MeasurementSchema(control=[AxisSpecs([ControlVar("a", np.arange(2.0))])], readout=[r])
+        assert schema.meta["readout"]["r"] == {
+            "kind": DataKind.TRACE, "unit": None, "shape": (3,),
+            "trailing_dims": [{"name": "freq", "unit": "Hz"}],
+        }
+        ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
+        meta = yaml.safe_load((tmp_path / "metadata.yaml").read_text())
+        assert meta["readout"]["r"] == {"kind": "trace", "unit": None, "shape": [3],
+                                        "trailing_dims": [{"name": "freq", "unit": "Hz"}]}
+
+
+# ===========================================================================
+# TrailingDim
+# ===========================================================================
+
+class TestTrailingDim:
+
+    def test_minimal(self):
+        td = TrailingDim("freq")
+        assert (td.name, td.unit, td.data_units, td.values, td.size) == ("freq", None, None, None, None)
+
+    def test_unknown_keyword_is_an_error(self):
+        with pytest.raises(TypeError):
+            TrailingDim("freq", value=np.arange(3.0))      # typo of "values"
+
+    @pytest.mark.parametrize("name", ["", None, 3])
+    def test_name_must_be_non_empty_string(self, name):
+        with pytest.raises(ValueError, match="non-empty string"):
+            TrailingDim(name)
+
+    def test_unit_and_data_units_are_exclusive(self):
+        with pytest.raises(ValueError, match="not both"):
+            TrailingDim("component", unit="V", data_units=["V", "V"], values=["X", "Y"])
+
+    def test_values_must_be_1d(self):
+        with pytest.raises(ValueError, match="1-D"):
+            TrailingDim("freq", values=np.zeros((2, 2)))
+
+    def test_data_units_must_be_a_list(self):
+        with pytest.raises(ValueError, match="list"):
+            TrailingDim("component", data_units="dB", values=["mag"])
+
+    def test_string_ndarray_values_become_list(self):
+        assert TrailingDim("c", values=np.array(["a", "b"])).values == ["a", "b"]
+
+    def test_data_units_tuple_becomes_list(self):
+        assert TrailingDim("c", values=["a", "b"], data_units=("V", "A")).data_units == ["V", "A"]
+
+    def test_numeric_values_kept_and_exposed(self):
+        f = np.linspace(4e9, 8e9, 5)
+        td = TrailingDim("freq", unit="Hz", values=f)
+        assert td.size == 5 and td.values is f
+        np.testing.assert_array_equal(td.numeric_values, f)
+
+    def test_string_values_have_no_numeric_values(self):
+        assert TrailingDim("c", values=["a", "b"]).numeric_values is None
+
+    def test_to_meta(self):
+        assert TrailingDim("freq", unit="Hz", values=np.arange(3.0)).to_meta() == {"name": "freq", "unit": "Hz"}
+        assert TrailingDim("c", values=["X", "Y"], data_units=["V", "V"]).to_meta() == {
+            "name": "c", "data_units": ["V", "V"], "values": ["X", "Y"]}
+        assert TrailingDim("sample").to_meta() == {"name": "sample"}
 
 
 # ===========================================================================
@@ -803,12 +855,12 @@ class TestStreamingWriterSpecs:
         StreamingWriter(root=tmp_path, readouts={"x": (), "sig": (4,)})
         m = {r["name"]: r for r in self._attrs(tmp_path)["zarro"]["readouts"]}
         assert m["x"] == {"name": "x", "kind": "scalar", "shape": [], "unit": None,
-                          "contains": None, "trailing_dims": []}
+                          "trailing_dims": []}
         assert m["sig"]["kind"] == "trace" and m["sig"]["shape"] == [4]
 
     def test_spec_fields_in_manifest_at_init(self, tmp_path):
         spec = ReadoutSpecs("S21", DataKind.TRACE, shape=(5,), unit="dBm",
-                            trailing_dims=[{"name": "freq", "unit": "Hz", "values": FREQ}])
+                            trailing_dims=[TrailingDim("freq", unit="Hz", values=FREQ)])
         StreamingWriter(root=tmp_path, readouts={"S21": spec})   # not closed
         m = self._attrs(tmp_path)["zarro"]["readouts"][0]
         assert (m["kind"], m["shape"], m["unit"]) == ("trace", [5], "dBm")
@@ -816,7 +868,7 @@ class TestStreamingWriterSpecs:
 
     def test_numeric_trailing_array_written_and_data_array_shape(self, tmp_path):
         spec = ReadoutSpecs("S21", DataKind.TRACE, shape=(5,),
-                            trailing_dims=[{"name": "freq", "values": FREQ}])
+                            trailing_dims=[TrailingDim("freq", values=FREQ)])
         sw = StreamingWriter(root=tmp_path, readouts={"S21": spec})
         g = zarr.open_group(str(tmp_path / "vault.zarr"), mode="r")
         np.testing.assert_array_equal(g["S21.freq"][:], FREQ)
@@ -926,7 +978,7 @@ class TestCoordinateDtype:
 
     def test_trailing_dims_keep_their_own_dtype(self, tmp_path):
         spec = ReadoutSpecs("S", DataKind.TRACE, shape=(3,), trailing_dims=[
-            {"name": "freq", "values": GHZ}])
+            TrailingDim("freq", values=GHZ)])
         _ghz_writer(tmp_path, [AxisSpecs([ControlVar("a", np.arange(2.0))])], readout=[spec])
         z = _group(tmp_path)
         assert z["S.freq"].dtype == np.float64
