@@ -31,6 +31,7 @@ A comprehensive guide to the `zarro` package for structured experimental data sa
    - [write_yaml](#62-write_yaml)
    - [Tags](#63-tags)
    - [Vault manifest](#64-vault-manifest)
+   - [Opening vaults without zarro](#65-opening-vaults-without-zarro-xarray-qimchi)
 7. [Adding Arrays After Initialization](#7-adding-arrays-after-initialization)
 8. [Reading Data](#8-reading-data)
    - [Quick overview with snapshot](#81-quick-overview-with-snapshot)
@@ -266,7 +267,7 @@ camera_spec = ReadoutSpecs("camera", DataKind.IMAGE, shape=(480, 640), unit="cou
 | `name` | `str` | Dimension name used in xarray (`"freq"`, `"component"`, …) |
 | `unit` | `str` | Unit of the axis **coordinate values**, e.g. `"Hz"` for a frequency axis |
 | `data_units` | `list[str]` | Unit of the **measured data in each labelled slice**, one per value, e.g. `["dB", "deg"]` for `["mag", "phase"]` |
-| `values` | `list` or `ndarray` | Coordinate values.  Numeric values are stored as `{readout}.{name}` in vault.zarr; string labels are stored in `metadata.yaml` |
+| `values` | `list` or `ndarray` | Coordinate values.  Stored as a `{readout}.{name}` array in vault.zarr (numbers, or string labels); string labels are also kept in the manifest and `metadata.yaml` |
 
 `unit` and `data_units` answer different questions, so a dimension uses one or the other, never both:
 
@@ -331,7 +332,8 @@ writer = ZarrWriter(
 
 Setting `initialize_arrays=True` creates:
 - One coordinate array per `ControlVar` (pre-filled with sweep values)
-- One data array per `ReadoutSpecs` (pre-allocated, filled with zeros)
+- One data array per `ReadoutSpecs` (pre-allocated; unwritten points read as NaN for float dtypes, 0 for integer)
+- Dimension names and units in each array's `zarr.json`, so plain xarray can open the vault ([§6.5](#65-opening-vaults-without-zarro-xarray-qimchi))
 - A `metadata.yaml` file
 
 If `initialize_arrays=False`, you can call `writer.add_array()` later to build up the vault manually.
@@ -461,7 +463,7 @@ ReadoutSpecs(
 # → run.to_xarray("S21") has dims ("power", "freq"), freq coords with attrs["units"] == "Hz"
 ```
 
-A TRACE whose samples represent named channels (e.g. lock-in X/Y) uses string labels. They are stored in `metadata.yaml` only (no extra zarr array):
+A TRACE whose samples represent named channels (e.g. lock-in X/Y) uses string labels. They are stored as a small `lockin_xy.component` string array and in the manifest:
 
 ```python
 ReadoutSpecs(
@@ -587,7 +589,56 @@ Besides the metadata above, every writer stores a small **manifest** in the vaul
 }
 ```
 
-Coordinate and data values are not duplicated here: they stay in their own arrays (`power`, `freq`, `S21.freq`, …). Only string labels (component names) and per-label `units` live in the manifest. `vault.metadata` does not include the manifest.
+Coordinate and data values are not duplicated here: they stay in their own arrays (`power`, `freq`, `S21.freq`, `S21.component`, …). String labels (component names) are also kept in the manifest, and per-label `data_units` live only there. `vault.metadata` does not include the manifest.
+
+### 6.5 Opening vaults without zarro (xarray, qimchi)
+
+Every array also records its **dimension names** and units in its own `zarr.json`, so plain xarray, and tools built on it such as qimchi, open a vault without zarro installed:
+
+```python
+import xarray as xr
+
+ds = xr.open_zarr("./data/0007/vault.zarr")
+# Dimensions:    (power: 20, freq: 101, S21.component: 2, S21.freq: 1601)
+# Coordinates:
+#   * power          (power) float64        [attrs: units="dBm"]
+#   * freq           (freq) float64         [attrs: units="Hz"]
+#   * S21.component  (S21.component) 'mag' 'phase'
+#   * S21.freq       (S21.freq) float64     [attrs: units="Hz"]
+# Data variables:
+#     S21            (power, freq, S21.component, S21.freq) float32
+```
+
+How the names are chosen:
+
+| Array | `dimension_names` | Attributes |
+|---|---|---|
+| Control variable alone on its axis (`power`) | `["power"]`, so it becomes the coordinate | `units` |
+| Control variables sharing axis *d* (`V1`, `V2`) | `["dim{d}"]` | `units` |
+| Readout | grid dims, then its trailing dims | `units`; `coordinates` = `"V1 V2"` when variables share an axis |
+| Trailing dim `freq` of readout `S21` | `["S21.freq"]` | `units` |
+| Trailing dim without a name | `S21.sample`, or `S21.row` / `S21.col` | |
+| Monitor `_time` / readouts | `["time"]` / `["time", ...]` | `_time`: `units = "s (unix epoch)"`; readouts: `coordinates = "_time"` |
+| `add_array` / `dump` | `dims=` argument, default `{name}.dim0`, `{name}.dim1`, … | `meta` |
+
+Trailing dims carry the readout's name (`S21.freq`, not `freq`) because xarray shares a dim name across the whole dataset, and two readouts may have different frequency grids.  `run.to_xarray(...)` keeps the short names (`freq`, `component`, `time`), so this is the one naming difference between the two.  Per-component `data_units` have no standard xarray place and stay in the manifest.
+
+**Unwritten points are NaN.**  Float readouts are created with fill value NaN, so a live or aborted run shows NaN at points not written yet, in any reader.  Integer readouts keep zarr's fill value `0`.
+
+xarray warns that the vault has no *consolidated metadata*.  This is harmless.  zarro does not consolidate on purpose: the consolidated copy would go stale while a run is being written, and a live reader would see truncated data.
+
+#### Older vaults: `upgrade_vault`
+
+Vaults written before this version have no dimension names, and plain xarray refuses them (`KeyError: ... missing the dimension_names metadata`).  `upgrade_vault` adds them:
+
+```python
+from zarro import upgrade_vault
+
+upgrade_vault("./data/0007", dry_run=True)   # list what would change
+upgrade_vault("./data/0007")                 # ["power: dimension_names=['power'], units='dBm'", ...]
+```
+
+It only edits each array's `zarr.json`, adding missing `dimension_names`, `units` and `coordinates`, and writes component labels kept only in the metadata as small string arrays.  Names or attributes already present are kept, no data is rewritten, and running it again changes nothing.  Fill values are not changed, so unwritten points of an unfinished old run still read as `0.0` outside zarro.  It accepts anything `open_vault` does, including vaults without a manifest.
 
 ---
 
@@ -609,12 +660,20 @@ writer.add_array(
 
 If `overwrite=False` and an array with that name already exists, a `KeyError` is raised.
 
-For writing multiple arrays at once without a schema, use `dump()`:
+`dims=` names the array's dimensions for xarray ([§6.5](#65-opening-vaults-without-zarro-xarray-qimchi)); the default is `{name}.dim0`, `{name}.dim1`, ….  A 1-D array whose dim has its own name becomes a coordinate:
+
+```python
+writer.add_array("detuning", np.linspace(-1, 1, 101), dims=["detuning"])
+writer.add_array("spectrum", spectrum, dims=["detuning"])   # spectrum.shape == (101,)
+```
+
+For writing multiple arrays at once without a schema, use `dump()`; `dims=` maps array names to dimension names:
 
 ```python
 writer.dump(
     data={"x": x_array, "y": y_array, "z": z_array},
     meta={"source": "post-processing"},
+    dims={"x": ["x"], "z": ["x"]},     # optional; y gets "y.dim0"
 )
 ```
 
@@ -723,7 +782,7 @@ run.trailing_units                   # {readout: {dim: data_units}} for labelled
 ### 8.4 Reading data arrays
 
 ```python
-# Raw array — 0.0 where nothing has been written yet
+# Raw array — the fill value where nothing has been written yet (NaN; 0.0 in older vaults)
 all_mag = run.read("S21_mag")           # shape (20, 1601)
 row_5   = run.read("S21_mag", (5,))     # shape (1601,)
 point   = run.read("S21_mag", (3, 100)) # scalar
@@ -855,13 +914,18 @@ mask = run.written_mask("S21_mag", order=my_order_array)
 
 **How it works:**
 
-- **Scalar** readouts are stored in plain chunks: a point is written when its
-  chunk file exists on disk.
-- **Trace/image** readouts are stored in shards: a point is written when any
-  of its values is non-zero (since zarr fills unwritten positions with 0.0).
-- In both cases, every position visited *before* the last confirmed written
-  position is also counted as written (order-prefix rule), so a genuine 0.0
-  inside the scanned region remains visible.
+- Float readouts written by this version have fill value NaN: a point is
+  written when any of its values is not NaN.  This is exact, a genuine 0.0
+  included.
+- Older vaults (and integer readouts) have fill value 0.0, and zarr does not
+  store chunks equal to it, so the mask is an estimate:
+  - **Scalar** readouts are stored in plain chunks: a point is written when its
+    chunk file exists on disk.
+  - **Trace/image** readouts are stored in shards: a point is written when any
+    of its values is non-zero.
+- In all cases, every position visited *before* the last confirmed written
+  position is also counted as written (order-prefix rule), so a value equal to
+  the fill value inside the scanned region remains visible.
 
 ### 8.7 Monitor runs (StreamingWriter)
 
@@ -1038,9 +1102,11 @@ writer.dump(
 You can also add arrays one at a time:
 
 ```python
-writer.add_array("Vgt_values", np.linspace(-1, 1, 200))
-writer.add_array("conductance", G_matrix)
+writer.add_array("Vgt_values", np.linspace(-1, 1, 200), dims=["Vgt_values"])
+writer.add_array("conductance", G_matrix)    # dims default to conductance.dim0, conductance.dim1
 ```
+
+`dims=` (on `add_array`) and `dims={name: [...]}` (on `dump`) name the dimensions that plain xarray shows ([§6.5](#65-opening-vaults-without-zarro-xarray-qimchi)).
 
 ---
 
@@ -1240,7 +1306,7 @@ da = run.to_xarray("S21")                 # dims ("time", "freq"), da.attrs["uni
 run.values("lockin_xy", component="X")    # shape (n_samples,)
 ```
 
-The same rules as `ZarrWriter` apply ([§3.3](#33-readoutspecs)): numeric `TrailingDim` values are stored as `{readout}.{dim}` arrays in `vault.zarr`, and string labels and `data_units` are kept in the manifest.  The manifest is written when the writer is created, so units and labels are available even while the run is still open.  Shape and kind are validated when the `ReadoutSpecs` is created; a `ReadoutSpecs` whose name differs from its dict key raises `ValueError`.  Plain tuples are not validated beyond their shape and are inferred as scalar / trace / image by length.
+The same rules as `ZarrWriter` apply ([§3.3](#33-readoutspecs)): `TrailingDim` values are stored as `{readout}.{dim}` arrays in `vault.zarr` (numbers or string labels), string labels are also kept in the manifest, and `data_units` only there.  Every array has a leading `time` dim for plain xarray ([§6.5](#65-opening-vaults-without-zarro-xarray-qimchi)).  The manifest is written when the writer is created, so units and labels are available even while the run is still open.  Shape and kind are validated when the `ReadoutSpecs` is created; a `ReadoutSpecs` whose name differs from its dict key raises `ValueError`.  Plain tuples are not validated beyond their shape and are inferred as scalar / trace / image by length.
 
 ---
 
@@ -1385,8 +1451,8 @@ writer.write_metadata(meta: dict = None)
 writer.write_yaml(meta: dict = None)
 
 # Array management
-writer.add_array(name: str, value: np.ndarray, meta: dict = None)
-writer.dump(data: dict, meta: dict = None)
+writer.add_array(name: str, value: np.ndarray, meta: dict = None, dims: list[str] = None)
+writer.dump(data: dict, meta: dict = None, dims: dict[str, list[str]] = None)
 ```
 
 ### NpzWriter
@@ -1454,9 +1520,16 @@ compute_sharding(shape: tuple, num_shards: int) → tuple   # compute shard shap
 ### Reader
 
 ```python
-from zarro import open_vault, Vault, VaultError
+from zarro import open_vault, upgrade_vault, Vault, VaultError
 from zarro.reader import Axis, Readout
 ```
+
+#### `upgrade_vault(path, *, dry_run=False) → list[str]`
+
+Adds missing xarray `dimension_names`, `units` and `coordinates` to each array's
+`zarr.json` of a vault written by an older zarro, and writes component labels kept
+only in the metadata as string arrays.  Metadata only, idempotent; returns one line
+per change.  See [§6.5](#65-opening-vaults-without-zarro-xarray-qimchi).
 
 #### `open_vault(path)`
 
@@ -1485,7 +1558,7 @@ Open a run directory for reading.
 Methods:
 
 ```python
-vault.read(name, selection=Ellipsis, *, component=None) → np.ndarray  # 0.0 at unwritten
+vault.read(name, selection=Ellipsis, *, component=None) → np.ndarray  # fill value (NaN) at unwritten
 vault.values(name, *, component=None) → np.ndarray                    # NaN at unwritten
 vault.written_mask(name, order=None) → np.ndarray                     # bool grid
 vault.snapshot()                                                        # print summary

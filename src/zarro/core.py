@@ -10,6 +10,7 @@ from typing import Optional
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import _dims
 from ._runs import latest_run_id, list_dirs
 
 
@@ -89,8 +90,8 @@ class TrailingDim:
         unit:       unit of the axis coordinate values, e.g. "Hz" for a frequency axis.
         data_units: unit of the measured data in each labelled slice, one per value,
                     e.g. ["dB", "deg"] for values ["mag", "phase"]. Use either unit or data_units.
-        values:     coordinate values. Numeric values are stored as an array in vault.zarr;
-                    string labels are stored in the metadata.
+        values:     coordinate values, stored as a "{readout}.{name}" array in vault.zarr
+                    (numbers or string labels); string labels are also kept in the metadata.
     """
     name: str
     unit: Optional[str] = None
@@ -197,15 +198,27 @@ def _readout_manifest(spec: ReadoutSpecs) -> dict:
 
 
 def _write_trailing_coords(group, spec: ReadoutSpecs, overwrite: bool) -> None:
-    """Store numeric trailing-dim coordinates as "{readout}.{dim}" arrays; string labels stay in metadata."""
+    """Store trailing-dim values as "{readout}.{dim}" arrays (numbers, or string labels such as
+    "mag"/"phase"), each its own dimension coordinate so plain xarray labels the axis.
+    String labels are also kept in the manifest."""
     for td in spec.trailing_dims or []:
+        if td.values is None:
+            continue
         values = td.numeric_values
         if values is None:
-            continue
+            values = np.asarray(td.values, dtype=str)
+        name = f"{spec.name}.{td.name}"
         arr = group.create_array(
-            name=f"{spec.name}.{td.name}", shape=values.shape, dtype=values.dtype, overwrite=overwrite
+            name=name, shape=values.shape, dtype=values.dtype if values.dtype.kind != "U" else str,
+            dimension_names=[name], attributes=_dims.array_attrs(td.unit), overwrite=overwrite,
         )
         arr[:] = values
+
+
+def _readout_dims(name: str, spec, leading: list[str], n_trailing: int) -> list[str]:
+    """dimension_names of a readout array; spec is a ReadoutSpecs or a plain shape tuple."""
+    names = [td.name for td in spec.trailing_dims or []] if isinstance(spec, ReadoutSpecs) else []
+    return leading + _dims.trailing_dims(name, names, n_trailing)
 
 
 @dataclass(slots=True)
@@ -382,12 +395,15 @@ class ZarrWriter:
 
     def _init_coord_arrays(self):
         """Initialize coordinate arrays for control variables."""
-        for ax in self.schema.control:
+        grid = _dims.grid_dims([ax.names for ax in self.schema.control])
+        for ax, dim in zip(self.schema.control, grid):
             for var in ax.controls:
                 arr = self.vault.create_array(
                     name=var.name,
                     shape=var.values.shape,
                     dtype="float64",  # float32 would merge distinct GHz-scale sweep points
+                    dimension_names=[dim],
+                    attributes=_dims.array_attrs(var.unit),
                     overwrite=self.overwrite,
                 )
                 arr[:] = np.asarray(var.values)
@@ -395,6 +411,11 @@ class ZarrWriter:
 
     def _init_data_arrays(self):
         """Initialize data arrays for measurement readouts."""
+        axes = [ax.names for ax in self.schema.control]
+        grid = _dims.grid_dims(axes)
+        coordinates = _dims.coordinates_attr(axes)
+        # NaN marks unwritten points (live or aborted runs) for any reader; integer dtypes keep 0
+        fill_value = np.nan if np.dtype(self.dtype).kind == "f" else None
 
         for readout in self.schema.readout:
 
@@ -430,6 +451,9 @@ class ZarrWriter:
                 shards=shard_shape,
                 chunks=chunk_shape,
                 dtype=self.dtype,  # FIX: use self.dtype instead of hardcoded "float32"
+                fill_value=fill_value,
+                dimension_names=_readout_dims(readout.name, readout, grid, len(shape) - len(grid)),
+                attributes=_dims.array_attrs(readout.unit, coordinates),
                 overwrite=self.overwrite,
             )
 
@@ -611,27 +635,42 @@ class ZarrWriter:
         self.write_yaml(meta)  # Also write a human-readable YAML manifest
 
 
-    def add_array(self, name: str, value: np.ndarray | list, meta: dict[str] = None):
-        """Add a new array to the vault after initialization. Useful for adding derived datasets."""
+    def add_array(self, name: str, value: np.ndarray | list, meta: dict[str] = None,
+                  dims: Optional[list[str]] = None):
+        """Add a new array to the vault after initialization. Useful for adding derived datasets.
+
+        Args:
+            dims: dimension names, one per axis, used by xarray. An array whose single dim has its
+                own name (dims=[name]) becomes a coordinate. Default "{name}.dim0", "{name}.dim1", ...
+        """
         if name in self.vault and not self.overwrite:
             raise KeyError(f"Dataset '{name}' already exists")
 
         value = np.asarray(value)
+        dims = list(dims) if dims is not None else _dims.generic_dims(name, value.ndim)
+        if len(dims) != value.ndim:
+            raise ValueError(f"array '{name}' has {value.ndim} dims, got dims={dims}")
 
         arr = self.vault.create_array(
             name=name,
             shape=value.shape,
             dtype=value.dtype,
+            dimension_names=dims,
             overwrite=self.overwrite,
             attributes=meta
         )
-        arr[:] = value
+        arr[...] = value
 
 
-    def dump(self, data: dict, meta: dict = None):
+    def dump(self, data: dict, meta: dict = None, dims: Optional[dict[str, list[str]]] = None):
+        """Write arrays and group attributes in one go (schemaless writing).
+
+        Args:
+            dims: optional {array name: dimension names}; see add_array.
+        """
         self.vault.attrs.update(meta or {})
         for key, value in data.items():
-            self.add_array(name=key, value=value)
+            self.add_array(name=key, value=value, dims=(dims or {}).get(key))
 
 
 @dataclass
@@ -736,19 +775,23 @@ class StreamingWriter:
             shape=(0,),
             chunks=(self.chunk_size,),
             dtype="float64",
+            dimension_names=[_dims.TIME_DIM],
+            attributes={"units": _dims.TIME_UNITS},
             overwrite=self.overwrite,
         )
 
         manifest = []
         for name, trailing in self._trailing.items():
+            spec = self.readouts[name]
             self.vault.create_array(
                 name=name,
                 shape=(0,) + trailing,
                 chunks=(self.chunk_size,) + trailing,
                 dtype=self.dtype,
+                dimension_names=_readout_dims(name, spec, [_dims.TIME_DIM], len(trailing)),
+                attributes=_dims.array_attrs(getattr(spec, "unit", None), "_time"),
                 overwrite=self.overwrite,
             )
-            spec = self.readouts[name]
             if isinstance(spec, ReadoutSpecs):
                 _write_trailing_coords(self.vault, spec, self.overwrite)
                 manifest.append(_readout_manifest(spec))

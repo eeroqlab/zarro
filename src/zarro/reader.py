@@ -9,8 +9,12 @@ The reader only needs numpy, zarr and pyyaml. It understands what zarro writes:
   array and one array per readout that grows along time.
 
 A run can be opened while it is still being written. Zarr fills points that have
-not been written with ``0.0``, so :meth:`Vault.written_mask` tells written from
-unwritten points, and :meth:`Vault.values` returns NaN for the latter.
+not been written with the array's fill value: NaN for float readouts written by
+this version, ``0.0`` in older vaults. :meth:`Vault.written_mask` tells written
+from unwritten points, and :meth:`Vault.values` returns NaN for the latter.
+
+Vaults also record xarray dimension names in each array's ``zarr.json``, so plain
+``xarray.open_zarr`` can read them; :func:`upgrade_vault` adds them to older vaults.
 
 Example
 -------
@@ -20,6 +24,7 @@ Example
 >>> signal = run.values("signal")           # NaN where not written yet
 """
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,9 +32,10 @@ import numpy as np
 import yaml
 import zarr
 
+from . import _dims
 from ._runs import ID_NAME, find_runs, list_dirs
 
-__all__ = ["Axis", "Readout", "Vault", "VaultError", "open_vault"]
+__all__ = ["Axis", "Readout", "Vault", "VaultError", "open_vault", "upgrade_vault"]
 
 
 _DIM_NAMES = ("sweep", "step", "frame", "volume")
@@ -243,8 +249,11 @@ class Vault:
             )
             for td in dims:
                 dim = td["name"]
-                if f"{name}.{dim}" in self._group:     # numeric coords live in their own array
-                    self.trailing_coords.setdefault(name, {})[dim] = np.asarray(self._group[f"{name}.{dim}"][:])
+                if f"{name}.{dim}" in self._group:     # values stored as their own array
+                    values = np.asarray(self._group[f"{name}.{dim}"][:])
+                    if values.dtype.kind not in "iufc":    # string labels: zarr returns StringDType
+                        values = np.array([str(v) for v in values])
+                    self.trailing_coords.setdefault(name, {})[dim] = values
                 elif isinstance(td.get("values"), list):   # string labels live in the manifest
                     self.trailing_coords.setdefault(name, {})[dim] = np.asarray(td["values"])
                 data_units = td.get("data_units", td.get("units"))   # "units": vaults before the rename
@@ -283,7 +292,8 @@ class Vault:
     # ── data ──────────────────────────────────────────────────────────
 
     def read(self, name: str, selection=Ellipsis, *, component: str | None = None) -> np.ndarray:
-        """Read a readout, indexed like the sweep grid, with ``0.0`` where nothing is written yet.
+        """Read a readout, indexed like the sweep grid, raw: unwritten points hold the fill value
+        (NaN for float readouts written by this version, ``0.0`` in older vaults).
 
         Parameters
         ----------
@@ -330,18 +340,22 @@ class Vault:
     def written_mask(self, name: str, order: np.ndarray | None = None) -> np.ndarray:
         """Boolean array over the sweep grid: True where the point has been written.
 
-        This is an estimate, because zarr does not store chunks that equal the
-        fill value ``0.0``. If you know the run finished, every point is written
-        and you don't need it. Monitor runs are always fully written.
+        If you know the run finished, every point is written and you don't need
+        it. Monitor runs are always fully written.
 
-        - Scalars are stored in plain chunks, so a point counts as written when
-          its chunk file exists.
-        - Trace and image readouts are stored in shards, so a point counts as
-          written when any of its values is non-zero.
+        - Float readouts written by this version have fill value NaN, so a point
+          counts as written when any of its values is not NaN. This is exact,
+          a real ``0.0`` included.
+        - Older vaults have fill value ``0.0``, and zarr does not store chunks
+          equal to it, so the mask is an estimate. Scalars are stored in plain
+          chunks: a point counts as written when its chunk file exists. Trace and
+          image readouts are stored in shards: a point counts as written when any
+          of its values is non-zero.
         - Points are assumed to be written in a fixed order, and every point
-          visited before the last one found is also counted as written. A real
-          ``0.0`` inside the scanned region therefore stays visible, but zeros
-          after the last non-zero point cannot be told from unwritten ones.
+          visited before the last one found is also counted as written. A value
+          equal to the fill value inside the scanned region therefore stays
+          visible, but such values after the last one found cannot be told from
+          unwritten points.
 
         Parameters
         ----------
@@ -353,7 +367,12 @@ class Vault:
         if self.kind == "monitor":
             return np.ones(grid, dtype=bool)
         array = self._group[name]
-        if array.shards is None:
+        fill = array.fill_value
+        if array.dtype.kind == "f" and fill is not None and np.isnan(fill):
+            data = np.asarray(array[...])
+            trailing = tuple(range(len(grid), data.ndim))
+            mask = ~np.isnan(data).all(axis=trailing) if trailing else ~np.isnan(data)
+        elif array.shards is None:
             mask = self._chunk_mask(name, array, grid)
         else:
             data = np.asarray(array[...])
@@ -615,3 +634,75 @@ def open_vault(path: str | Path) -> Vault:
                     f"ambiguous experiment ID '{stem}': found {names}"
                 )
     return Vault(path)
+
+
+def upgrade_vault(path: str | Path, *, dry_run: bool = False) -> list[str]:
+    """Add xarray dimension names and units to a vault written before zarro recorded them,
+    so plain ``xarray.open_zarr`` (and tools built on it) can open it.
+
+    Only metadata changes: missing ``dimension_names`` and missing ``units``/``coordinates``
+    attributes are added to each array's ``zarr.json``; dimension names or attributes already
+    there are kept. Component labels that live only in the metadata are also written as small
+    ``"{readout}.{dim}"`` string arrays. No data is rewritten and fill values stay as they
+    were, so unwritten points of an unfinished old run still read as ``0.0`` outside zarro.
+    Running it again changes nothing.
+
+    *path* is anything :func:`open_vault` accepts. Returns one line per change (what would
+    change when ``dry_run=True``).
+    """
+    run = open_vault(path)
+    group = run._group
+    plan: dict[str, tuple[list[str], dict]] = {}   # array name -> (dimension_names, attributes)
+
+    if run.kind == "monitor":
+        lead, coordinates = [_dims.TIME_DIM], "_time"
+        plan["_time"] = (lead, {"units": _dims.TIME_UNITS})
+    else:
+        by_dim: dict[int, list[Axis]] = {}
+        for ax in run.axes.values():
+            by_dim.setdefault(ax.dim, []).append(ax)
+        axes = [[ax.name for ax in by_dim[d]] for d in sorted(by_dim)]
+        lead, coordinates = _dims.grid_dims(axes), _dims.coordinates_attr(axes)
+        for d, dim in zip(sorted(by_dim), lead):
+            for ax in by_dim[d]:
+                plan[ax.name] = ([dim], _dims.array_attrs(ax.unit))
+
+    labels: dict[str, np.ndarray] = {}
+    for name, r in run.readouts.items():
+        n_trailing = group[name].ndim - len(lead)
+        plan[name] = (lead + _dims.trailing_dims(name, r.trailing_dims, n_trailing),
+                      _dims.array_attrs(r.unit, coordinates))
+        for dim in r.trailing_dims:
+            key = f"{name}.{dim}"
+            if key in group:
+                plan[key] = ([key], _dims.array_attrs(run._dim_unit.get(name, {}).get(dim)))
+            elif dim in run.trailing_coords.get(name, {}):
+                labels[key] = run.trailing_coords[name][dim]
+    for key in group.array_keys():   # anything else, e.g. arrays from add_array/dump
+        plan.setdefault(key, (_dims.generic_dims(key, group[key].ndim), {}))
+
+    changes = []
+    for key, (dims, attrs) in plan.items():
+        meta_path = run.path / "vault.zarr" / key / "zarr.json"
+        meta = json.loads(meta_path.read_text())
+        old_attrs = meta.get("attributes") or {}
+        added = {k: v for k, v in attrs.items() if k not in old_attrs}
+        set_dims = not meta.get("dimension_names")
+        if not set_dims and not added:
+            continue
+        what = ([f"dimension_names={dims}"] if set_dims else []) + [f"{k}={v!r}" for k, v in added.items()]
+        changes.append(f"{key}: " + ", ".join(what))
+        if not dry_run:
+            if set_dims:
+                meta["dimension_names"] = dims
+            meta["attributes"] = {**old_attrs, **added}
+            meta_path.write_text(json.dumps(meta, indent=2))
+
+    if labels:
+        writable = None if dry_run else zarr.open_group(str(run.path / "vault.zarr"), mode="r+")
+        for key, values in labels.items():
+            changes.append(f"{key}: new label array {[str(v) for v in values]}")
+            if writable is not None:
+                arr = writable.create_array(name=key, shape=values.shape, dtype=str, dimension_names=[key])
+                arr[:] = np.asarray(values, dtype=str)
+    return changes

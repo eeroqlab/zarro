@@ -1,6 +1,37 @@
 CHANGES
 =======
 
+[2026-11-30]
+- core: vaults open with plain xarray (xr.open_zarr / xr.load_dataset(engine="zarr")), and so
+  in qimchi, without zarro. Every array now records dimension_names and units in its zarr.json
+  (before, xarray raised KeyError "missing the dimension_names metadata").
+  * grid dims: a control variable alone on its axis names the dim ("Vg"); variables sharing
+    axis d use "dim{d}" and are listed in the readouts' CF "coordinates" attribute
+  * trailing dims carry the readout name ("S21.freq", "S21.component"), since xarray dims are
+    shared across the dataset; unnamed ones are "S21.sample" / "S21.row", "S21.col"
+  * monitor runs: all arrays start with a "time" dim, "_time" (units "s (unix epoch)") is a
+    coordinate of every readout
+  * Vault.to_xarray keeps its short names (freq, component, time); data_units stay in the manifest
+  * shared naming rule in new zarro/_dims.py (used by the writers and upgrade_vault)
+- core: string TrailingDim labels (e.g. component ["mag", "phase"]) are also written as a
+  "{readout}.{dim}" string array so plain xarray shows them; they stay in the manifest too
+- core: ZarrWriter creates float readout arrays with fill value NaN (integer dtypes keep 0), so
+  unwritten points of live or aborted runs read as NaN in any reader. Vault.read() now returns
+  NaN there for new vaults (0.0 before); Vault.values() is unchanged.
+- core: add_array(..., dims=None) and dump(..., dims=None) name dimensions for xarray; default
+  "{name}.dim0", "{name}.dim1", ...; a dims length mismatch raises ValueError. add_array also
+  accepts 0-d values.
+- reader: written_mask is exact for NaN-filled readouts (any non-NaN value = written, a real 0.0
+  included); vaults with fill 0.0 keep the chunk-file / non-zero heuristics; order-prefix rule kept
+- reader: new zarro.upgrade_vault(path, dry_run=False) for older vaults: adds missing
+  dimension_names / units / coordinates to each array's zarr.json (metadata only, existing
+  values kept, idempotent) and writes component labels as string arrays; fill values unchanged
+- reader: string label arrays are read back as plain str arrays (zarr returns StringDType)
+- tests: plain-xarray sweep/monitor/schemaless tests, NaN-fill mask tests, upgrade_vault tests;
+  written_mask/interrupted tests run with both NaN fill and an emulated old 0.0 fill
+- docs: new §6.5 Opening vaults without zarro (naming table, NaN fill, consolidated-metadata
+  note, upgrade_vault); §3.3, §4.1, §5.2, §6.4, §7, §8.4, §8.6, §11, §12.8, §14 updated
+
 [2026-11-29]
 - core: new TrailingDim dataclass (name, unit, data_units, values) describing one trailing axis
   of a readout; exported from zarro. ReadoutSpecs.trailing_dims now takes TrailingDim objects
