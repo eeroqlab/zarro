@@ -7,9 +7,10 @@ import json
 from datetime import datetime
 from enum import StrEnum
 from typing import Optional
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import _dims
 from ._runs import latest_run_id, list_dirs
 
 
@@ -80,20 +81,72 @@ class AxisSpecs:
         return [c.name for c in self.controls]
 
 
+@dataclass(eq=False)
+class TrailingDim:
+    """One named trailing axis of a readout, e.g. a frequency axis or a set of component labels.
+
+    Args:
+        name:       dimension name, used in to_xarray and as "{readout}.{name}" for stored values.
+        unit:       unit of the axis coordinate values, e.g. "Hz" for a frequency axis.
+        data_units: unit of the measured data in each labelled slice, one per value,
+                    e.g. ["dB", "deg"] for values ["mag", "phase"]. Use either unit or data_units.
+        values:     coordinate values, stored as a "{readout}.{name}" array in vault.zarr
+                    (numbers or string labels); string labels are also kept in the metadata.
+    """
+    name: str
+    unit: Optional[str] = None
+    data_units: Optional[list[str]] = None
+    values: Optional[list | np.ndarray] = None
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError(f"TrailingDim name must be a non-empty string, got {self.name!r}")
+        if self.unit is not None and self.data_units is not None:
+            raise ValueError(
+                f"trailing dim '{self.name}': give unit (axis values) or data_units (data per slice), not both"
+            )
+        if self.values is not None:
+            arr = np.asarray(self.values)
+            if arr.ndim != 1:
+                raise ValueError(f"trailing dim '{self.name}': values must be 1-D, got shape {arr.shape}")
+            if arr.dtype.kind in "US":
+                self.values = arr.tolist()
+        if self.data_units is not None:
+            if not isinstance(self.data_units, (list, tuple)):
+                raise ValueError(f"trailing dim '{self.name}': data_units must be a list, one unit per value")
+            self.data_units = list(self.data_units)
+
+    @property
+    def size(self) -> Optional[int]:
+        return None if self.values is None else len(self.values)
+
+    @property
+    def numeric_values(self) -> Optional[np.ndarray]:
+        """Values stored as a zarr array; None for string labels or no values."""
+        if self.values is None:
+            return None
+        arr = np.asarray(self.values)
+        return arr if np.issubdtype(arr.dtype, np.number) else None
+
+    def to_meta(self) -> dict:
+        """Entry stored in the manifest and metadata.yaml; numeric values live in zarr instead."""
+        meta = {"name": self.name}
+        if self.unit is not None:
+            meta["unit"] = self.unit
+        if self.data_units is not None:
+            meta["data_units"] = self.data_units
+        if self.values is not None and self.numeric_values is None:
+            meta["values"] = list(self.values)
+        return meta
+
+
 @dataclass(slots=True)
 class ReadoutSpecs:
     name: str
     kind: DataKind
     unit: Optional[str] = None
-    shape: Optional[tuple[int, ...]] = None  # For trace/array data, specify the shape of the trailing dimensions (e.g. trace length or image height/width)
-    contains: Optional[str | list[str]] = None
-    trailing_dims: Optional[list[dict]] = None
-    # trailing_dims: ordered list of dicts describing trailing dimensions, e.g.:
-    #   [{"name": "component", "values": ["mag", "phase"], "units": ["Hz", "dBm"]},
-    #    {"name": "freq", "unit": "Hz", "values": np.linspace(4e9, 8e9, 1601)}]
-    # Numeric value arrays are stored in vault.zarr as "{readout_name}.{dim_name}".
-    # String value arrays (e.g. component labels) go into metadata only.
-    # "units" (list) on a component dim gives per-label units; exposed in to_xarray attrs.
+    shape: Optional[tuple[int, ...]] = None  # trailing shape: () for scalars, (N,) for traces, (H, W) for images
+    trailing_dims: Optional[list[TrailingDim]] = None  # names, coordinates and units of the trailing axes, in order
 
     def __post_init__(self):
         self.kind = DataKind(self.kind)
@@ -105,56 +158,33 @@ class ReadoutSpecs:
             raise ValueError(
                 f"readout '{self.name}': kind '{self.kind}' needs a {ndim}-D shape, got shape={self.shape}"
             )
-
-        # contains as a list of labels on a trace/image is shorthand for a component dim
-        if isinstance(self.contains, list) and self.trailing_dims is None and shape:
-            self.trailing_dims = [{"name": "component", "values": list(self.contains)}]
         if self.trailing_dims is None:
             return
 
+        self.trailing_dims = list(self.trailing_dims)
+        for td in self.trailing_dims:
+            if not isinstance(td, TrailingDim):
+                raise TypeError(
+                    f"readout '{self.name}': trailing_dims entries must be TrailingDim, got "
+                    f"{type(td).__name__}; use TrailingDim(name, unit=..., data_units=..., values=...)"
+                )
         if len(self.trailing_dims) > len(shape):
             raise ValueError(
                 f"readout '{self.name}': {len(self.trailing_dims)} trailing_dims for shape {self.shape}"
             )
-        dims = []
         for i, td in enumerate(self.trailing_dims):
-            if not isinstance(td, dict) or not isinstance(td.get("name"), str):
-                raise ValueError(f"readout '{self.name}': each trailing_dims entry needs a string 'name'")
-            td = dict(td)
-            if td.get("values") is not None:
-                arr = np.asarray(td["values"])
-                if arr.ndim != 1 or len(arr) != shape[i]:
-                    raise ValueError(
-                        f"readout '{self.name}': trailing dim '{td['name']}' has values of shape "
-                        f"{arr.shape}, expected ({shape[i]},)"
-                    )
-                if arr.dtype.kind in "US":
-                    td["values"] = arr.tolist()
-            if td.get("units") is not None:
-                if not isinstance(td["units"], (list, tuple)) or len(td["units"]) != shape[i]:
-                    raise ValueError(
-                        f"readout '{self.name}': trailing dim '{td['name']}' needs {shape[i]} units"
-                    )
-                td["units"] = list(td["units"])
-            dims.append(td)
-        names = [td["name"] for td in dims]
+            if td.size is not None and td.size != shape[i]:
+                raise ValueError(
+                    f"readout '{self.name}': trailing dim '{td.name}' has values of shape "
+                    f"({td.size},), expected ({shape[i]},)"
+                )
+            if td.data_units is not None and len(td.data_units) != shape[i]:
+                raise ValueError(
+                    f"readout '{self.name}': trailing dim '{td.name}' needs {shape[i]} data_units"
+                )
+        names = [td.name for td in self.trailing_dims]
         if len(set(names)) != len(names):
             raise ValueError(f"readout '{self.name}': duplicate trailing dim names {names}")
-        self.trailing_dims = dims
-
-
-def _keep_in_meta(k: str, v) -> bool:
-    """Return True if a trailing_dim key-value pair should be stored in metadata.yaml."""
-    if k != "values":
-        return True
-    if isinstance(v, (list, tuple)):
-        return bool(v) and isinstance(v[0], str)
-    return False  # numpy array → goes in zarr
-
-
-def _meta_trailing_dims(spec: ReadoutSpecs) -> list[dict]:
-    """trailing_dims as stored in metadata: numeric value arrays are left out (they live in zarr)."""
-    return [{k: v for k, v in td.items() if _keep_in_meta(k, v)} for td in spec.trailing_dims or []]
 
 
 def _readout_manifest(spec: ReadoutSpecs) -> dict:
@@ -163,24 +193,32 @@ def _readout_manifest(spec: ReadoutSpecs) -> dict:
         "kind": str(spec.kind),
         "shape": list(spec.shape or ()),
         "unit": spec.unit,
-        "contains": spec.contains,
-        "trailing_dims": _meta_trailing_dims(spec),
+        "trailing_dims": [td.to_meta() for td in spec.trailing_dims or []],
     }
 
 
 def _write_trailing_coords(group, spec: ReadoutSpecs, overwrite: bool) -> None:
-    """Store numeric trailing-dim coordinates as "{readout}.{dim}" arrays; string labels stay in metadata."""
+    """Store trailing-dim values as "{readout}.{dim}" arrays (numbers, or string labels such as
+    "mag"/"phase"), each its own dimension coordinate so plain xarray labels the axis.
+    String labels are also kept in the manifest."""
     for td in spec.trailing_dims or []:
-        values = td.get("values")
+        if td.values is None:
+            continue
+        values = td.numeric_values
         if values is None:
-            continue
-        values = np.asarray(values)
-        if not np.issubdtype(values.dtype, np.number):
-            continue
+            values = np.asarray(td.values, dtype=str)
+        name = f"{spec.name}.{td.name}"
         arr = group.create_array(
-            name=f"{spec.name}.{td['name']}", shape=values.shape, dtype=values.dtype, overwrite=overwrite
+            name=name, shape=values.shape, dtype=values.dtype if values.dtype.kind != "U" else str,
+            dimension_names=[name], attributes=_dims.array_attrs(td.unit), overwrite=overwrite,
         )
         arr[:] = values
+
+
+def _readout_dims(name: str, spec, leading: list[str], n_trailing: int) -> list[str]:
+    """dimension_names of a readout array; spec is a ReadoutSpecs or a plain shape tuple."""
+    names = [td.name for td in spec.trailing_dims or []] if isinstance(spec, ReadoutSpecs) else []
+    return leading + _dims.trailing_dims(name, names, n_trailing)
 
 
 @dataclass(slots=True)
@@ -222,13 +260,15 @@ class MeasurementSchema:
         return {"version": 2, "kind": "sweep", "axes": axes, "readouts": readouts}
 
     def __post_init__(self):
-        readout_meta = {}
-        for r in self.readout:
-            specs = asdict(r)
-            specs.pop("name")
-            if r.trailing_dims:
-                specs["trailing_dims"] = _meta_trailing_dims(r)
-            readout_meta[r.name] = specs
+        readout_meta = {
+            r.name: {
+                "kind": r.kind,
+                "unit": r.unit,
+                "shape": r.shape,
+                "trailing_dims": None if r.trailing_dims is None else [td.to_meta() for td in r.trailing_dims],
+            }
+            for r in self.readout
+        }
 
         self.meta = {
             "control": self.axis_names,
@@ -355,12 +395,15 @@ class ZarrWriter:
 
     def _init_coord_arrays(self):
         """Initialize coordinate arrays for control variables."""
-        for ax in self.schema.control:
+        grid = _dims.grid_dims([ax.names for ax in self.schema.control])
+        for ax, dim in zip(self.schema.control, grid):
             for var in ax.controls:
                 arr = self.vault.create_array(
                     name=var.name,
                     shape=var.values.shape,
                     dtype="float64",  # float32 would merge distinct GHz-scale sweep points
+                    dimension_names=[dim],
+                    attributes=_dims.array_attrs(var.unit),
                     overwrite=self.overwrite,
                 )
                 arr[:] = np.asarray(var.values)
@@ -368,6 +411,11 @@ class ZarrWriter:
 
     def _init_data_arrays(self):
         """Initialize data arrays for measurement readouts."""
+        axes = [ax.names for ax in self.schema.control]
+        grid = _dims.grid_dims(axes)
+        coordinates = _dims.coordinates_attr(axes)
+        # NaN marks unwritten points (live or aborted runs) for any reader; integer dtypes keep 0
+        fill_value = np.nan if np.dtype(self.dtype).kind == "f" else None
 
         for readout in self.schema.readout:
 
@@ -403,6 +451,9 @@ class ZarrWriter:
                 shards=shard_shape,
                 chunks=chunk_shape,
                 dtype=self.dtype,  # FIX: use self.dtype instead of hardcoded "float32"
+                fill_value=fill_value,
+                dimension_names=_readout_dims(readout.name, readout, grid, len(shape) - len(grid)),
+                attributes=_dims.array_attrs(readout.unit, coordinates),
                 overwrite=self.overwrite,
             )
 
@@ -584,27 +635,42 @@ class ZarrWriter:
         self.write_yaml(meta)  # Also write a human-readable YAML manifest
 
 
-    def add_array(self, name: str, value: np.ndarray | list, meta: dict[str] = None):
-        """Add a new array to the vault after initialization. Useful for adding derived datasets."""
+    def add_array(self, name: str, value: np.ndarray | list, meta: dict[str] = None,
+                  dims: Optional[list[str]] = None):
+        """Add a new array to the vault after initialization. Useful for adding derived datasets.
+
+        Args:
+            dims: dimension names, one per axis, used by xarray. An array whose single dim has its
+                own name (dims=[name]) becomes a coordinate. Default "{name}.dim0", "{name}.dim1", ...
+        """
         if name in self.vault and not self.overwrite:
             raise KeyError(f"Dataset '{name}' already exists")
 
         value = np.asarray(value)
+        dims = list(dims) if dims is not None else _dims.generic_dims(name, value.ndim)
+        if len(dims) != value.ndim:
+            raise ValueError(f"array '{name}' has {value.ndim} dims, got dims={dims}")
 
         arr = self.vault.create_array(
             name=name,
             shape=value.shape,
             dtype=value.dtype,
+            dimension_names=dims,
             overwrite=self.overwrite,
             attributes=meta
         )
-        arr[:] = value
+        arr[...] = value
 
 
-    def dump(self, data: dict, meta: dict = None):
+    def dump(self, data: dict, meta: dict = None, dims: Optional[dict[str, list[str]]] = None):
+        """Write arrays and group attributes in one go (schemaless writing).
+
+        Args:
+            dims: optional {array name: dimension names}; see add_array.
+        """
         self.vault.attrs.update(meta or {})
         for key, value in data.items():
-            self.add_array(name=key, value=value)
+            self.add_array(name=key, value=value, dims=(dims or {}).get(key))
 
 
 @dataclass
@@ -663,12 +729,12 @@ class StreamingWriter:
         root:        directory for vault.zarr and metadata.yaml
         readouts:    dict mapping readout name to either its trailing shape
                      (() for scalars, (N,) for traces, (H, W) for images) or a
-                     ReadoutSpecs, which also records unit, contains and
-                     trailing_dims (see ReadoutSpecs). A ReadoutSpecs name must
-                     match its key. Both forms can be mixed.
+                     ReadoutSpecs, which also records unit and trailing_dims
+                     (see ReadoutSpecs). A ReadoutSpecs name must match its key.
+                     Both forms can be mixed.
                      Example: {"lockin_X": (), "S21": ReadoutSpecs("S21", DataKind.TRACE,
                                shape=(1601,), unit="dBm",
-                               trailing_dims=[{"name": "freq", "unit": "Hz", "values": freqs}])}
+                               trailing_dims=[TrailingDim("freq", unit="Hz", values=freqs)])}
         chunk_size:  number of samples per chunk along the time axis.
                      Also the buffer size — flush() is called automatically
                      once this many samples have been buffered.
@@ -709,26 +775,30 @@ class StreamingWriter:
             shape=(0,),
             chunks=(self.chunk_size,),
             dtype="float64",
+            dimension_names=[_dims.TIME_DIM],
+            attributes={"units": _dims.TIME_UNITS},
             overwrite=self.overwrite,
         )
 
         manifest = []
         for name, trailing in self._trailing.items():
+            spec = self.readouts[name]
             self.vault.create_array(
                 name=name,
                 shape=(0,) + trailing,
                 chunks=(self.chunk_size,) + trailing,
                 dtype=self.dtype,
+                dimension_names=_readout_dims(name, spec, [_dims.TIME_DIM], len(trailing)),
+                attributes=_dims.array_attrs(getattr(spec, "unit", None), "_time"),
                 overwrite=self.overwrite,
             )
-            spec = self.readouts[name]
             if isinstance(spec, ReadoutSpecs):
                 _write_trailing_coords(self.vault, spec, self.overwrite)
                 manifest.append(_readout_manifest(spec))
             else:
                 manifest.append({
                     "name": name, "kind": ("scalar", "trace", "image")[min(len(trailing), 2)],
-                    "shape": list(trailing), "unit": None, "contains": None, "trailing_dims": [],
+                    "shape": list(trailing), "unit": None, "trailing_dims": [],
                 })
         self.vault.attrs["zarro"] = {"version": 2, "kind": "monitor", "axes": [], "readouts": manifest}
 

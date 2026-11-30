@@ -9,6 +9,7 @@ Run with:  pytest tests/test_reader.py
 
 import numpy as np
 import pytest
+import zarr
 
 from zarro import (
     AxisSpecs,
@@ -17,6 +18,7 @@ from zarro import (
     MeasurementSchema,
     ReadoutSpecs,
     StreamingWriter,
+    TrailingDim,
     WriteType,
     ZarrWriter,
 )
@@ -55,7 +57,7 @@ def make_2d_schema(writetype=WriteType.POINTWISE, with_image=False):
     b = ControlVar("b", np.linspace(0, 1, N_B, dtype=np.float32), unit="Hz")
     readouts = [
         ReadoutSpecs("scalar", DataKind.SCALAR, unit="dBm"),
-        ReadoutSpecs("trace",  DataKind.TRACE,  shape=(N_T,), unit="V", contains="S21"),
+        ReadoutSpecs("trace",  DataKind.TRACE,  shape=(N_T,), unit="V"),
     ]
     if with_image:
         readouts.append(ReadoutSpecs("image", DataKind.IMAGE, shape=(N_H, N_W)))
@@ -80,6 +82,22 @@ def strip_manifest(path):
     import zarr as _zarr
     g = _zarr.open_group(str(path / "vault.zarr"), mode="r+")
     g.attrs.pop("zarro", None)
+
+
+@pytest.fixture(params=["nan_fill", "zero_fill"])
+def fill_mode(request, monkeypatch):
+    """Run a test against vaults from this version (NaN fill) and, emulating older
+    writers, with zarr's default 0.0 fill so the legacy heuristics stay covered."""
+    if request.param == "zero_fill":
+        create = zarr.Group.create_array
+
+        def legacy(self, *args, fill_value=None, **kwargs):
+            if fill_value is not None and np.isnan(fill_value):
+                fill_value = None
+            return create(self, *args, fill_value=fill_value, **kwargs)
+
+        monkeypatch.setattr(zarr.Group, "create_array", legacy)
+    return request.param
 
 
 def finished_vault(tmp_path):
@@ -196,7 +214,7 @@ class TestVaultStructure2D:
         assert r.shape == ()
         assert r.unit == "dBm"
 
-    def test_trace_readout_unit_and_contains(self, tmp_path):
+    def test_trace_readout_unit(self, tmp_path):
         schema = make_2d_schema()
         ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True).write_metadata()
         v = Vault(tmp_path)
@@ -204,7 +222,7 @@ class TestVaultStructure2D:
         assert r.kind == "trace"
         assert r.shape == (N_T,)
         assert r.unit == "V"
-        assert r.contains == "S21"
+        assert not hasattr(r, "contains")
 
     def test_image_readout_kind_and_shape(self, tmp_path):
         schema = make_2d_schema(with_image=True)
@@ -293,9 +311,9 @@ def make_image_schema_with_layers():
         readout=[
             ReadoutSpecs("res", DataKind.IMAGE, shape=(3, N_T),
                          trailing_dims=[
-                             {"name": "component", "values": ["fpts", "mag", "phase"],
-                              "units": ["Hz", "dBm", "deg"]},
-                             {"name": "sample"},
+                             TrailingDim("component", values=["fpts", "mag", "phase"],
+                                         data_units=["Hz", "dBm", "deg"]),
+                             TrailingDim("sample"),
                          ]),
             ReadoutSpecs("scalar", DataKind.SCALAR),
         ],
@@ -370,6 +388,7 @@ class TestComponent:
 # TestWrittenMaskSweep — partial writes, chunk-file mask and shard heuristic
 # ===========================================================================
 
+@pytest.mark.usefixtures("fill_mode")
 class TestWrittenMaskSweep:
 
     def test_nothing_written_all_false(self, tmp_path):
@@ -468,6 +487,7 @@ class TestWrittenMaskSweep:
 # TestWrittenMaskOrder — custom visiting order
 # ===========================================================================
 
+@pytest.mark.usefixtures("fill_mode")
 class TestWrittenMaskOrder:
 
     def test_snake_order_prefix_rule(self, tmp_path):
@@ -509,6 +529,7 @@ class TestWrittenMaskOrder:
 # TestInterrupted — partial run with extra metadata
 # ===========================================================================
 
+@pytest.mark.usefixtures("fill_mode")
 class TestInterrupted:
 
     def test_extra_meta_stored_and_readable(self, tmp_path):
@@ -682,7 +703,7 @@ class TestToXarray:
         write_full_image_layers(tmp_path)
         v = Vault(tmp_path)
         da = v.to_xarray("res")
-        # contains=["fpts","mag","phase"] → first trailing dim named "component"
+        # trailing dims: component (labels fpts/mag/phase) and sample
         assert da.dims == ("a", "b", "component", "sample")
         assert da.shape == (N_A, N_B, 3, N_T)
         np.testing.assert_array_equal(da.coords["component"].values, ["fpts", "mag", "phase"])
@@ -982,7 +1003,7 @@ def make_trace_with_freq_schema():
                 DataKind.TRACE,
                 shape=(N_T,),
                 unit="dBm",
-                trailing_dims=[{"name": "freq", "unit": "Hz", "values": FREQ_VALS}],
+                trailing_dims=[TrailingDim("freq", unit="Hz", values=FREQ_VALS)],
             ),
         ],
         writetype=WriteType.POINTWISE,
@@ -1000,8 +1021,7 @@ def make_trace_with_string_trailing_schema():
                 "lockin_xy",
                 DataKind.TRACE,
                 shape=(2,),
-                contains=["X", "Y"],
-                trailing_dims=[{"name": "component", "values": ["X", "Y"]}],
+                trailing_dims=[TrailingDim("component", values=["X", "Y"])],
             ),
         ],
         writetype=WriteType.POINTWISE,
@@ -1019,13 +1039,16 @@ class TestTrailingDims:
         assert "S21.freq" in g, "numeric trailing coord array must be written as readout.dimname"
         np.testing.assert_array_almost_equal(np.asarray(g["S21.freq"][:]), FREQ_VALS)
 
-    def test_string_labels_not_written_to_zarr(self, tmp_path):
-        """String trailing_dim values must stay in metadata.yaml, not appear in vault.zarr."""
+    def test_string_labels_written_to_zarr_and_manifest(self, tmp_path):
+        """String labels are stored as a "{readout}.{dim}" array (for plain xarray) and in the manifest."""
         schema = make_trace_with_string_trailing_schema()
         ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True).write_metadata()
         import zarr as _zarr
         g = _zarr.open_group(str(tmp_path / "vault.zarr"), mode="r")
-        assert "lockin_xy.component" not in g
+        assert [str(x) for x in g["lockin_xy.component"][:]] == ["X", "Y"]
+        assert g.attrs["zarro"]["readouts"][0]["trailing_dims"][0]["values"] == ["X", "Y"]
+        labels = Vault(tmp_path).trailing_coords["lockin_xy"]["component"]
+        assert labels.dtype.kind == "U" and list(labels) == ["X", "Y"]
 
     def test_trailing_coords_loaded_on_open_numeric(self, tmp_path):
         """Vault.trailing_coords is populated with the numeric freq array."""
@@ -1102,7 +1125,7 @@ class TestTrailingDims:
         assert "freq" in da.coords
 
     def test_component_units_in_xarray_attrs(self, tmp_path):
-        """'units' list in trailing_dim dict surfaces as component_units attr in DataArray."""
+        """data_units of the component dim surface as the component_units attr in the DataArray."""
         write_full_image_layers(tmp_path)
         v = Vault(tmp_path)
         da = v.to_xarray("res")
@@ -1121,78 +1144,89 @@ class TestTrailingDims:
 
 
 # ===========================================================================
-# TestContainsPromotion — contains-as-list auto-promotes to trailing_dims
+# TestLegacyContains — vaults written before `contains` was removed
 # ===========================================================================
 
-class TestContainsPromotion:
+def make_legacy_lockin_vault(tmp_path, readout_meta, manifest_entry=None):
+    """Lock-in X/Y vault whose readout metadata looks like an older zarro wrote it.
 
-    def _make_schema_contains_only(self):
-        """Schema using the old contains=list style (no explicit trailing_dims)."""
-        a = ControlVar("a", np.linspace(0, 1, N_A, dtype=np.float32))
-        b = ControlVar("b", np.linspace(0, 1, N_B, dtype=np.float32))
-        return MeasurementSchema(
-            control=[AxisSpecs([a]), AxisSpecs([b])],
-            readout=[
-                ReadoutSpecs("lockin", DataKind.TRACE, shape=(2,),
-                             contains=["X", "Y"]),
-            ],
-            writetype=WriteType.POINTWISE,
-        )
+    readout_meta replaces the readout spec in metadata.yaml and attrs["schema"]; the
+    attrs["zarro"] manifest is removed, or replaced by manifest_entry if given.
+    """
+    import yaml
+    import zarr as _zarr
+    a = ControlVar("a", np.linspace(0, 1, N_A, dtype=np.float32))
+    b = ControlVar("b", np.linspace(0, 1, N_B, dtype=np.float32))
+    schema = MeasurementSchema(
+        control=[AxisSpecs([a]), AxisSpecs([b])],
+        readout=[ReadoutSpecs("lockin", DataKind.TRACE, shape=(2,))],
+        writetype=WriteType.ALL,
+    )
+    data = np.random.default_rng(5).random((N_A, N_B, 2)).astype(np.float32)
+    w = ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
+    w.write_all({"lockin": data})
+    w.write_metadata()
 
-    def test_trailing_dims_set_after_promotion(self):
-        """MeasurementSchema.__post_init__ populates trailing_dims on the ReadoutSpecs."""
-        schema = self._make_schema_contains_only()
-        r = schema.readout[0]
-        assert r.trailing_dims is not None
-        assert r.trailing_dims[0]["name"] == "component"
-        assert r.trailing_dims[0]["values"] == ["X", "Y"]
+    g = _zarr.open_group(str(tmp_path / "vault.zarr"), mode="r+")
+    attrs = dict(g.attrs)
+    attrs["schema"]["readout"]["lockin"] = readout_meta
+    if manifest_entry is None:
+        attrs.pop("zarro")
+    else:
+        attrs["zarro"]["readouts"] = [manifest_entry]
+    g.attrs.clear()
+    g.attrs.update(attrs)
+    meta = yaml.safe_load((tmp_path / "metadata.yaml").read_text())
+    meta["readout"]["lockin"] = readout_meta
+    (tmp_path / "metadata.yaml").write_text(yaml.safe_dump(meta))
+    return data
 
-    def test_component_labels_in_metadata(self, tmp_path):
-        """Auto-promoted labels appear in metadata.yaml trailing_dims."""
-        schema = self._make_schema_contains_only()
-        ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True).write_metadata()
-        import yaml
-        meta = yaml.safe_load((tmp_path / "metadata.yaml").read_text())
-        td = meta["readout"]["lockin"]["trailing_dims"]
-        assert any(d["name"] == "component" and d.get("values") == ["X", "Y"] for d in td)
 
-    def test_component_labels_loadable_via_trailing_coords(self, tmp_path):
-        """Vault.trailing_coords picks up auto-promoted string labels."""
-        schema = self._make_schema_contains_only()
-        ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True).write_metadata()
+OLD_SPEC = {"kind": "trace", "unit": None, "shape": [2], "contains": ["X", "Y"], "trailing_dims": None}
+
+
+class TestLegacyContains:
+
+    def test_contains_list_becomes_component_dim(self, tmp_path):
+        data = make_legacy_lockin_vault(tmp_path, OLD_SPEC)
         v = Vault(tmp_path)
-        assert "lockin" in v.trailing_coords
+        assert v.readouts["lockin"].trailing_dims == ("component",)
         np.testing.assert_array_equal(v.trailing_coords["lockin"]["component"], ["X", "Y"])
+        np.testing.assert_array_almost_equal(v.read("lockin", component="Y"), data[:, :, 1])
 
-    def test_select_component_works_via_trailing_coords(self, tmp_path):
-        """component= selection works for readouts with no contains but trailing_dims set."""
-        schema = self._make_schema_contains_only()
-        rng = np.random.default_rng(1)
-        data = rng.random((N_A, N_B, 2), dtype=np.float32)
-        w = ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
-        for i in range(N_A):
-            for j in range(N_B):
-                w.write_point((i, j), {"lockin": data[i, j]})
-        w.write_metadata()
-        v = Vault(tmp_path)
-        result = v.read("lockin", component="X")
-        assert result.shape == (N_A, N_B)
-        np.testing.assert_array_almost_equal(result, data[:, :, 0])
-
-    def test_to_xarray_dims_from_auto_promotion(self, tmp_path):
-        """to_xarray uses the auto-promoted trailing_dims for dim names and coords."""
-        schema = self._make_schema_contains_only()
-        rng = np.random.default_rng(2)
-        data = rng.random((N_A, N_B, 2), dtype=np.float32)
-        w = ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
-        for i in range(N_A):
-            for j in range(N_B):
-                w.write_point((i, j), {"lockin": data[i, j]})
-        w.write_metadata()
-        v = Vault(tmp_path)
-        da = v.to_xarray("lockin")
-        assert "component" in da.dims
+    def test_contains_list_to_xarray(self, tmp_path):
+        make_legacy_lockin_vault(tmp_path, OLD_SPEC)
+        da = Vault(tmp_path).to_xarray("lockin")
+        assert da.dims == ("a", "b", "component")
         np.testing.assert_array_equal(da.coords["component"].values, ["X", "Y"])
+
+    def test_old_parallel_unit_list_becomes_data_units(self, tmp_path):
+        make_legacy_lockin_vault(tmp_path, {**OLD_SPEC, "unit": ["V", "mV"]})
+        v = Vault(tmp_path)
+        assert v.readouts["lockin"].unit is None
+        assert v.trailing_units["lockin"]["component"] == ["V", "mV"]
+        assert v.to_xarray("lockin").attrs["component_units"] == {"X": "V", "Y": "mV"}
+
+    def test_contains_string_is_ignored(self, tmp_path):
+        make_legacy_lockin_vault(tmp_path, {**OLD_SPEC, "contains": "lock-in output"})
+        v = Vault(tmp_path)
+        assert v.readouts["lockin"].trailing_dims == ()
+        assert not hasattr(v.readouts["lockin"], "contains")
+
+    def test_explicit_trailing_dims_win_over_contains(self, tmp_path):
+        spec = {**OLD_SPEC, "trailing_dims": [{"name": "ch", "values": ["a", "b"]}]}
+        make_legacy_lockin_vault(tmp_path, spec)
+        assert Vault(tmp_path).readouts["lockin"].trailing_dims == ("ch",)
+
+    def test_manifest_with_contains_and_old_units_key(self, tmp_path):
+        """Manifests written before the rename carry "contains" and per-label "units"."""
+        entry = {"name": "lockin", "kind": "trace", "shape": [2], "unit": None, "contains": ["X", "Y"],
+                 "trailing_dims": [{"name": "component", "values": ["X", "Y"], "units": ["V", "mV"]}]}
+        make_legacy_lockin_vault(tmp_path, OLD_SPEC, manifest_entry=entry)
+        v = Vault(tmp_path)
+        assert v.readouts["lockin"].trailing_dims == ("component",)
+        assert v.trailing_units["lockin"]["component"] == ["V", "mV"]
+        assert not hasattr(v.readouts["lockin"], "contains")
 
 
 # ===========================================================================
@@ -1200,12 +1234,13 @@ class TestContainsPromotion:
 # ===========================================================================
 
 def make_trace_xy_vault(tmp_path):
-    """2D sweep, TRACE readout with shape=(2,), contains=['X','Y']."""
+    """2D sweep, TRACE readout with shape=(2,) and component labels X, Y."""
     a = ControlVar("a", np.linspace(0, 1, N_A, dtype=np.float32))
     b = ControlVar("b", np.linspace(0, 1, N_B, dtype=np.float32))
     schema = MeasurementSchema(
         control=[AxisSpecs([a]), AxisSpecs([b])],
-        readout=[ReadoutSpecs("lockin_xy", DataKind.TRACE, shape=(2,), contains=["X", "Y"])],
+        readout=[ReadoutSpecs("lockin_xy", DataKind.TRACE, shape=(2,),
+                              trailing_dims=[TrailingDim("component", values=["X", "Y"])])],
         writetype=WriteType.POINTWISE,
     )
     rng = np.random.default_rng(0)
@@ -1253,7 +1288,7 @@ class TestSelectComponentTrace:
 
 class TestSnapshot:
 
-    def test_snapshot_contains_shape_and_kind(self, tmp_path, capsys):
+    def test_snapshot_shows_shape_and_kind(self, tmp_path, capsys):
         schema = make_2d_schema()
         ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True).write_metadata()
         Vault(tmp_path).snapshot()
@@ -1417,11 +1452,12 @@ def make_spec_monitor(tmp_path, n=3, close=True):
     specs = {
         "temp": ReadoutSpecs("temp", DataKind.SCALAR, unit="K"),
         "S21": ReadoutSpecs("S21", DataKind.TRACE, shape=(N_T,), unit="dBm",
-                            trailing_dims=[{"name": "freq", "unit": "Hz", "values": MON_FREQ}]),
-        "lockin": ReadoutSpecs("lockin", DataKind.TRACE, shape=(2,), unit="V", contains=["X", "Y"]),
+                            trailing_dims=[TrailingDim("freq", unit="Hz", values=MON_FREQ)]),
+        "lockin": ReadoutSpecs("lockin", DataKind.TRACE, shape=(2,), unit="V",
+                               trailing_dims=[TrailingDim("component", values=["X", "Y"])]),
         "res": ReadoutSpecs("res", DataKind.IMAGE, shape=(3, N_T), trailing_dims=[
-            {"name": "component", "values": ["fpts", "mag", "phase"], "units": ["Hz", "dBm", "deg"]},
-            {"name": "freq", "unit": "Hz", "values": MON_FREQ}]),
+            TrailingDim("component", values=["fpts", "mag", "phase"], data_units=["Hz", "dBm", "deg"]),
+            TrailingDim("freq", unit="Hz", values=MON_FREQ)]),
         "raw": (2,),
     }
     sw = StreamingWriter(root=tmp_path, readouts=specs, chunk_size=2)
@@ -1457,7 +1493,7 @@ class TestMonitorReadoutSpecs:
         np.testing.assert_array_equal(v.trailing_coords["S21"]["freq"], MON_FREQ)
         assert v.trailing_units["res"]["component"] == ["Hz", "dBm", "deg"]
 
-    def test_component_read_via_contains_promotion(self, tmp_path):
+    def test_component_read(self, tmp_path):
         data = make_spec_monitor(tmp_path)
         v = Vault(tmp_path)
         assert v.readouts["lockin"].trailing_dims == ("component",)
@@ -1477,14 +1513,14 @@ class TestMonitorReadoutSpecs:
         np.testing.assert_array_almost_equal(v.to_xarray("temp").values, data["temp"])
         assert v.to_xarray("raw").dims == ("time", "sample")
 
-    def test_snapshot_handles_list_contains_and_units(self, tmp_path, capsys):
+    def test_snapshot_handles_list_unit(self, tmp_path, capsys):
+        """Old vaults may still carry a list-valued readout unit."""
         write_full_image_layers(tmp_path)
         strip_manifest(tmp_path)
         v = Vault(tmp_path)
-        v.readouts["res"] = Readout("res", "image", (3, N_T), ["Hz", "dBm", "deg"], ["fpts", "mag", "phase"])
+        v.readouts["res"] = Readout("res", "image", (3, N_T), ["Hz", "dBm", "deg"])
         v.snapshot()
-        out = capsys.readouterr().out
-        assert "fpts, mag, phase" in out and "Hz, dBm, deg" in out
+        assert "Hz, dBm, deg" in capsys.readouterr().out
 
     def test_snapshot_shows_unit(self, tmp_path, capsys):
         make_spec_monitor(tmp_path)
@@ -1590,3 +1626,284 @@ class TestCoordinatePrecision:
         np.testing.assert_array_equal(v.axes["fb"].values, GHZ + 3e9)
         da = v.to_xarray("x")
         np.testing.assert_array_equal(da.coords["fa"].values, GHZ)
+
+
+# ===========================================================================
+# TestTrailingDimReading — dim units on coordinates, component position, dims column
+# ===========================================================================
+
+SNAP_FREQ = np.linspace(4e9, 8e9, N_T)
+
+
+def make_dims_vault(tmp_path):
+    a = ControlVar("a", np.arange(N_A, dtype=np.float64), unit="V")
+    schema = MeasurementSchema(
+        control=[AxisSpecs([a])],
+        readout=[
+            ReadoutSpecs("temp", DataKind.SCALAR, unit="K"),
+            ReadoutSpecs("S21_mag", DataKind.TRACE, shape=(N_T,), unit="dB",
+                         trailing_dims=[TrailingDim("freq", unit="Hz", values=SNAP_FREQ)]),
+            ReadoutSpecs("S21", DataKind.IMAGE, shape=(2, N_T), trailing_dims=[
+                TrailingDim("component", values=["mag", "phase"], data_units=["dB", "deg"]),
+                TrailingDim("freq", unit="Hz", values=SNAP_FREQ)]),
+            ReadoutSpecs("FS", DataKind.IMAGE, shape=(N_T, 2), trailing_dims=[       # component second
+                TrailingDim("freq", unit="Hz", values=SNAP_FREQ),
+                TrailingDim("component", values=["mag", "phase"], data_units=["dB", "deg"])]),
+        ],
+        writetype=WriteType.ALL,
+    )
+    rng = np.random.default_rng(9)
+    data = {"temp": rng.random(N_A), "S21_mag": rng.random((N_A, N_T)),
+            "S21": rng.random((N_A, 2, N_T)), "FS": rng.random((N_A, N_T, 2))}
+    w = ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
+    w.write_all(data)
+    w.write_metadata()
+    return {k: v.astype(np.float32) for k, v in data.items()}
+
+
+class TestTrailingDimReading:
+
+    def test_dim_unit_on_xarray_coordinate(self, tmp_path):
+        make_dims_vault(tmp_path)
+        da = Vault(tmp_path).to_xarray("S21_mag")
+        assert da.coords["freq"].attrs["units"] == "Hz"
+        assert da.attrs["units"] == "dB"
+
+    def test_component_first(self, tmp_path):
+        data = make_dims_vault(tmp_path)
+        v = Vault(tmp_path)
+        np.testing.assert_array_almost_equal(v.read("S21", component="phase"), data["S21"][:, 1, :])
+        da = v.to_xarray("S21", component="phase")
+        assert da.dims == ("a", "freq") and da.coords["freq"].attrs["units"] == "Hz"
+
+    def test_component_not_first(self, tmp_path):
+        data = make_dims_vault(tmp_path)
+        v = Vault(tmp_path)
+        np.testing.assert_array_almost_equal(v.read("FS", component="phase"), data["FS"][:, :, 1])
+        np.testing.assert_array_almost_equal(v.values("FS", component="mag"), data["FS"][:, :, 0])
+        da = v.to_xarray("FS", component="phase")
+        assert da.dims == ("a", "freq")
+        np.testing.assert_array_almost_equal(da.values, data["FS"][:, :, 1])
+        full = v.to_xarray("FS")
+        assert full.dims == ("a", "freq", "component")
+        assert full.attrs["component_units"] == {"mag": "dB", "phase": "deg"}
+
+    def test_component_with_selection(self, tmp_path):
+        data = make_dims_vault(tmp_path)
+        v = Vault(tmp_path)
+        np.testing.assert_array_almost_equal(v.read("FS", (1,), component="mag"), data["FS"][1, :, 0])
+
+    def test_no_component_dim_raises(self, tmp_path):
+        make_dims_vault(tmp_path)
+        with pytest.raises(VaultError, match="no named components"):
+            Vault(tmp_path).read("S21_mag", component="mag")
+
+    def test_unknown_component_raises(self, tmp_path):
+        make_dims_vault(tmp_path)
+        with pytest.raises(VaultError, match="not found.*\\['mag', 'phase'\\]"):
+            Vault(tmp_path).read("S21", component="real")
+
+    def test_snapshot_dims_column(self, tmp_path, capsys):
+        make_dims_vault(tmp_path)
+        Vault(tmp_path).snapshot()
+        lines = {ln.split()[0]: ln for ln in capsys.readouterr().out.splitlines() if ln.strip()}
+        assert "dims" in lines["name"] and "contains" not in lines["name"]
+        assert lines["temp"].rstrip().endswith("—")
+        assert lines["S21_mag"].rstrip().endswith("freq (Hz)")
+        assert lines["S21"].rstrip().endswith("component[mag (dB), phase (deg)], freq (Hz)")
+        assert lines["FS"].rstrip().endswith("freq (Hz), component[mag (dB), phase (deg)]")
+
+    def test_snapshot_labels_without_data_units(self, tmp_path, capsys):
+        make_trace_xy_vault(tmp_path)
+        Vault(tmp_path).snapshot()
+        assert "component[X, Y]" in capsys.readouterr().out
+
+
+# ===========================================================================
+# Plain xarray (xr.open_zarr, as used by qimchi) on vaults written by zarro
+# ===========================================================================
+
+def open_plain(path):
+    """Open a run's vault.zarr the way tools without zarro do."""
+    import warnings
+    xr = pytest.importorskip("xarray")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")    # "no consolidated metadata"
+        return xr.open_zarr(str(path / "vault.zarr")).load()
+
+
+def make_old_style(path):
+    """Strip what this version adds to each zarr.json and the label arrays, like an older vault."""
+    import json
+    import shutil
+    root = path / "vault.zarr"
+    for meta_path in root.glob("*/zarr.json"):
+        meta = json.loads(meta_path.read_text())
+        if meta.get("node_type") != "array":
+            continue
+        if meta.get("data_type") == "string":
+            shutil.rmtree(meta_path.parent)
+            continue
+        meta.pop("dimension_names", None)
+        meta["attributes"] = {k: v for k, v in (meta.get("attributes") or {}).items()
+                              if k not in ("units", "coordinates")}
+        meta_path.write_text(json.dumps(meta))
+
+
+class TestPlainXarraySweep:
+
+    def test_finished_2d_matches_vault(self, tmp_path):
+        scalar, trace = finished_vault(tmp_path)
+        ds = open_plain(tmp_path)
+        assert ds["scalar"].dims == ("a", "b")
+        assert ds["trace"].dims == ("a", "b", "trace.sample")
+        np.testing.assert_array_equal(ds["scalar"].values, scalar)
+        np.testing.assert_array_equal(ds["trace"].values, trace)
+        np.testing.assert_array_equal(ds["a"].values, Vault(tmp_path).axes["a"].values)
+        assert ds["a"].attrs["units"] == "V" and ds["b"].attrs["units"] == "Hz"
+        assert ds["scalar"].attrs["units"] == "dBm" and ds["trace"].attrs["units"] == "V"
+
+    def test_shared_axis_uses_dim_and_coordinates(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, schema=make_1d_schema(), overwrite=True, initialize_arrays=True)
+        w.write_all({"scalar": np.arange(N_B, dtype=np.float32),
+                     "trace": np.ones((N_B, N_T), dtype=np.float32)})
+        ds = open_plain(tmp_path)
+        assert ds["scalar"].dims == ("dim0",)
+        assert {"c", "d"} <= set(ds["scalar"].coords)
+        assert ds["c"].dims == ("dim0",) and ds["c"].attrs["units"] == "T"
+        assert "units" not in ds["d"].attrs
+
+    def test_trailing_dims_labelled(self, tmp_path):
+        data = make_dims_vault(tmp_path)
+        ds = open_plain(tmp_path)
+        assert ds["S21"].dims == ("a", "S21.component", "S21.freq")
+        assert ds["FS"].dims == ("a", "FS.freq", "FS.component")
+        assert [str(x) for x in ds["S21.component"].values] == ["mag", "phase"]
+        np.testing.assert_array_equal(ds["S21.freq"].values, SNAP_FREQ)
+        assert ds["S21.freq"].attrs["units"] == "Hz"
+        np.testing.assert_array_equal(ds["FS"].sel({"FS.component": "phase"}).values, data["FS"][..., 1])
+        np.testing.assert_array_equal(ds["S21_mag"].values, data["S21_mag"])
+
+    def test_partial_run_reads_nan(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        w.write_point((0, 0), {"scalar": 1.0, "trace": np.ones(N_T)})
+        ds = open_plain(tmp_path)
+        assert ds["scalar"].values[0, 0] == 1.0
+        assert np.isnan(ds["scalar"].values.ravel()[1:]).all()
+        assert np.isnan(ds["trace"].values[1:]).all()
+
+    def test_integer_dtype_keeps_zero_fill(self, tmp_path):
+        ZarrWriter(root=tmp_path, schema=make_2d_schema(), dtype="int32", overwrite=True, initialize_arrays=True)
+        assert zarr.open_group(str(tmp_path / "vault.zarr"))["scalar"].fill_value == 0
+
+    def test_dump_default_and_custom_dims(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, overwrite=True)
+        freq = np.linspace(1, 2, N_T)
+        w.dump({"freq": freq, "S": np.ones((N_A, N_T)), "T": np.zeros((2, 2))},
+               dims={"freq": ["freq"], "S": ["row", "freq"]})
+        ds = open_plain(tmp_path)
+        assert ds["S"].dims == ("row", "freq")
+        np.testing.assert_array_equal(ds["freq"].values, freq)
+        assert ds["T"].dims == ("T.dim0", "T.dim1")
+
+    def test_add_array_dims_length_checked(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, overwrite=True)
+        with pytest.raises(ValueError, match="has 2 dims"):
+            w.add_array("S", np.ones((2, 3)), dims=["x"])
+
+
+class TestNanFillMask:
+
+    def test_real_zero_at_last_point_counts_as_written(self, tmp_path):
+        """With a NaN fill the mask is exact; under the old heuristic this 0.0 was unwritten."""
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        w.write_point((0, 0), {"scalar": 1.0, "trace": np.ones(N_T)})
+        w.write_point((0, 1), {"scalar": 0.0, "trace": np.zeros(N_T)})
+        v = Vault(tmp_path)
+        for name in ("scalar", "trace"):
+            mask = v.written_mask(name)
+            assert mask[0, :2].all() and mask.sum() == 2
+        assert v.values("scalar")[0, 1] == 0.0
+
+    def test_raw_read_returns_nan_for_unwritten(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        w.write_point((0, 0), {"scalar": 2.0})
+        raw = Vault(tmp_path).read("scalar")
+        assert raw[0, 0] == 2.0 and np.isnan(raw[1, 1])
+
+
+class TestPlainXarrayMonitor:
+
+    def test_time_coordinate_and_labels(self, tmp_path):
+        data = make_spec_monitor(tmp_path)
+        ds = open_plain(tmp_path)
+        assert ds["temp"].dims == ("time",)
+        np.testing.assert_array_equal(ds["_time"].values, [100.0, 101.0, 102.0])
+        assert ds["_time"].attrs["units"] == "s (unix epoch)"
+        assert "_time" in ds["temp"].coords
+        assert ds["res"].dims == ("time", "res.component", "res.freq")
+        assert [str(x) for x in ds["res.component"].values] == ["fpts", "mag", "phase"]
+        assert ds["raw"].dims == ("time", "raw.sample")
+        np.testing.assert_array_equal(ds["S21"].values, data["S21"])
+        assert ds["S21"].attrs["units"] == "dBm"
+
+    def test_open_mid_run(self, tmp_path):
+        make_spec_monitor(tmp_path, n=3, close=False)    # flushed, close() not called yet
+        ds = open_plain(tmp_path)
+        assert ds.sizes["time"] == 3 and "count" not in ds.attrs
+
+
+class TestUpgradeVault:
+
+    def test_old_sweep_becomes_readable(self, tmp_path):
+        from zarro import upgrade_vault
+        xr = pytest.importorskip("xarray")
+        data = make_dims_vault(tmp_path)
+        make_old_style(tmp_path)
+        with pytest.raises(KeyError, match="dimension_names"):
+            open_plain(tmp_path)
+        changes = upgrade_vault(tmp_path)
+        assert any(c.startswith("S21.component: new label array") for c in changes)
+        ds = open_plain(tmp_path)
+        assert ds["S21"].dims == ("a", "S21.component", "S21.freq")
+        assert [str(x) for x in ds["FS.component"].values] == ["mag", "phase"]
+        assert ds["a"].attrs["units"] == "V" and ds["S21.freq"].attrs["units"] == "Hz"
+        np.testing.assert_array_equal(ds["FS"].values, data["FS"])
+        assert upgrade_vault(tmp_path) == []     # idempotent
+
+    def test_dry_run_writes_nothing(self, tmp_path):
+        from zarro import upgrade_vault
+        make_dims_vault(tmp_path)
+        make_old_style(tmp_path)
+        before = {p: p.read_text() for p in (tmp_path / "vault.zarr").glob("*/zarr.json")}
+        assert upgrade_vault(tmp_path, dry_run=True)
+        assert {p: p.read_text() for p in (tmp_path / "vault.zarr").glob("*/zarr.json")} == before
+        assert not (tmp_path / "vault.zarr" / "S21.component").exists()
+
+    def test_pre_manifest_vault_and_extra_arrays(self, tmp_path):
+        from zarro import upgrade_vault
+        scalar, _ = finished_vault(tmp_path)
+        ZarrWriter(root=tmp_path, schema=make_2d_schema()).add_array("extra", np.ones(3), dims=["mine"])
+        make_old_style(tmp_path)
+        strip_manifest(tmp_path)
+        upgrade_vault(tmp_path)
+        ds = open_plain(tmp_path)
+        assert ds["scalar"].dims == ("a", "b")
+        np.testing.assert_array_equal(ds["scalar"].values, scalar)
+        assert ds["extra"].dims == ("extra.dim0",)
+
+    def test_keeps_existing_dimension_names(self, tmp_path):
+        from zarro import upgrade_vault
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        w.add_array("extra", np.ones(3), dims=["mine"])
+        assert upgrade_vault(tmp_path) == []
+        assert open_plain(tmp_path)["extra"].dims == ("mine",)
+
+    def test_monitor(self, tmp_path):
+        from zarro import upgrade_vault
+        make_spec_monitor(tmp_path)
+        make_old_style(tmp_path)
+        upgrade_vault(tmp_path)
+        ds = open_plain(tmp_path)
+        assert ds["lockin"].dims == ("time", "lockin.component")
+        assert "_time" in ds["lockin"].coords
