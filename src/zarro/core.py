@@ -27,9 +27,16 @@ def serialize(x):
 
 
 class DataKind(StrEnum):
-    SCALAR = "scalar"
-    TRACE = "trace"
-    IMAGE = "image"
+    """Shape of one readout per grid point: 0-D scalar up to a 4-D array."""
+    SCALAR = "scalar"   # ()
+    TRACE = "trace"     # (N,)
+    IMAGE = "image"     # (H, W)
+    VOLUME = "volume"   # 3-D, e.g. (gate1, gate2, freq) or (component, gate, freq)
+    ARRAY = "array"     # 4-D, e.g. (component, gate1, gate2, freq)
+
+
+# A readout larger than this per grid point is chunked inside the readout (see _split_readout)
+MAX_CHUNK_BYTES = 1024 * 1024
 
 class WriteType(StrEnum):
     POINTWISE = "pointwise"
@@ -153,7 +160,7 @@ class ReadoutSpecs:
         if self.shape is not None:
             self.shape = tuple(self.shape)
         shape = self.shape or ()
-        ndim = {DataKind.SCALAR: 0, DataKind.TRACE: 1, DataKind.IMAGE: 2}[self.kind]
+        ndim = _dims.KINDS.index(self.kind)
         if len(shape) != ndim:
             raise ValueError(
                 f"readout '{self.name}': kind '{self.kind}' needs a {ndim}-D shape, got shape={self.shape}"
@@ -213,6 +220,21 @@ def _write_trailing_coords(group, spec: ReadoutSpecs, overwrite: bool) -> None:
             dimension_names=[name], attributes=_dims.array_attrs(td.unit), overwrite=overwrite,
         )
         arr[:] = values
+
+
+def _split_readout(trailing: tuple[int, ...], itemsize: int) -> Optional[tuple[int, ...]]:
+    """Chunk shape inside one readout larger than MAX_CHUNK_BYTES, or None if it fits in one chunk.
+
+    Splits the leading trailing axes, keeping the last one whole, until a chunk fits:
+    float32 (100, 100, 1601) -> (1, 100, 1601); (2, 100, 100, 1601) -> (1, 1, 100, 1601).
+    """
+    if int(np.prod(trailing)) * itemsize <= MAX_CHUNK_BYTES:
+        return None
+    for k in range(1, len(trailing)):
+        chunk = (1,) * k + trailing[k:]
+        if int(np.prod(chunk)) * itemsize <= MAX_CHUNK_BYTES:
+            return chunk
+    return (1,) * (len(trailing) - 1) + trailing[-1:]
 
 
 def _readout_dims(name: str, spec, leading: list[str], n_trailing: int) -> list[str]:
@@ -417,33 +439,23 @@ class ZarrWriter:
         # NaN marks unwritten points (live or aborted runs) for any reader; integer dtypes keep 0
         fill_value = np.nan if np.dtype(self.dtype).kind == "f" else None
 
+        n_grid = len(self._control_shape)
+        itemsize = np.dtype(self.dtype).itemsize
+
         for readout in self.schema.readout:
-
-            match readout.kind:
-                case DataKind.SCALAR:
-                    shape = self._control_shape
+            trailing = tuple(readout.shape or ())
+            shape = self._control_shape + trailing
+            inner = _split_readout(trailing, itemsize)
+            if inner is not None:
+                # large readout: one shard file per grid point, chunked inside the readout
+                shard_shape = (1,) * n_grid + trailing
+                chunk_shape = (1,) * n_grid + inner
+            else:
+                chunk_shape = self._get_chunk_shape() + trailing
+                if not trailing or self.schema.writetype == WriteType.ALL:
                     shard_shape = None
-                    chunk_shape = self._get_chunk_shape()
-
-                case DataKind.TRACE:
-                    shape = self._control_shape + (readout.shape[0],)
-                    if self.schema.writetype == WriteType.ALL:
-                        shard_shape = None
-                    else:
-                        shard_shape = self._get_shard_shape(shape, data_kind=DataKind.TRACE)
-                    chunk_shape = self._get_chunk_shape() + (readout.shape[0],)
-                    
-                # FIX: IMAGE was previously unhandled (raised NotImplementedError)
-                case DataKind.IMAGE:
-                    shape = self._control_shape + readout.shape  # readout.shape is (H, W)
-                    if self.schema.writetype == WriteType.ALL:
-                        shard_shape = None
-                    else:
-                        shard_shape = self._get_shard_shape(shape, data_kind=DataKind.IMAGE)
-                    chunk_shape = self._get_chunk_shape() + readout.shape
-
-                case _:
-                    raise NotImplementedError(f"Unsupported measurement kind: {readout.kind}")
+                else:
+                    shard_shape = self._get_shard_shape(shape, len(trailing))
 
             arr = self.vault.create_array(
                 name=readout.name,
@@ -483,9 +495,10 @@ class ZarrWriter:
                 return shape
 
 
-    def _get_shard_shape(self, shape: tuple[int, ...], data_kind: DataKind) -> tuple[int, ...]:
+    def _get_shard_shape(self, shape: tuple[int, ...], n_trailing: int) -> tuple[int, ...]:
         """
         Compute the shard shape for a given array shape and target shard size.
+        The last n_trailing dims are the readout's own and are never split.
         """
         # Compute the total number of elements in the array
         total_elements = np.prod(shape)
@@ -508,24 +521,9 @@ class ZarrWriter:
             case WriteType.ALL:
                 return shape  # no sharding needed for full writes
 
-        match data_kind:
-            case DataKind.SCALAR:
-                true_shape = shape
-                shard_shape = compute_sharding(true_shape[index], num_shards)
-                shard_shape += true_shape[outro]
-
-            case DataKind.TRACE:
-                true_shape = shape[:-1]  # control dims only
-                shard_shape = compute_sharding(true_shape[index], num_shards)
-                shard_shape += true_shape[outro] + (shape[-1],)
-
-            # FIX: IMAGE was missing from this match (needed for _init_data_arrays IMAGE case)
-            case DataKind.IMAGE:
-                true_shape = shape[:-2]  # control dims only
-                shard_shape = compute_sharding(true_shape[index], num_shards)
-                shard_shape += true_shape[outro] + shape[-2:]
-
-        return shard_shape
+        n_grid = len(shape) - n_trailing
+        grid_shape = shape[:n_grid]  # control dims only
+        return compute_sharding(grid_shape[index], num_shards) + grid_shape[outro] + shape[n_grid:]
 
 
     def _write(self, index: tuple[int, ...], data: dict[str, np.ndarray], writetype: WriteType):
@@ -720,7 +718,8 @@ class StreamingWriter:
 
     Arrays start at size 0 and grow along the time axis with each call to
     append(). Samples are buffered in memory and flushed to disk in batches
-    of chunk_size to minimise the number of resize operations.
+    of chunk_size (or sooner, once max_buffer_bytes are buffered) to minimise
+    the number of resize operations.
 
     A '_time' array is always written alongside the data, storing Unix
     timestamps (float64) for each sample.
@@ -728,7 +727,8 @@ class StreamingWriter:
     Args:
         root:        directory for vault.zarr and metadata.yaml
         readouts:    dict mapping readout name to either its trailing shape
-                     (() for scalars, (N,) for traces, (H, W) for images) or a
+                     (() for scalars, (N,) for traces, (H, W) for images, 3-D
+                     for volumes, 4-D for arrays) or a
                      ReadoutSpecs, which also records unit and trailing_dims
                      (see ReadoutSpecs). A ReadoutSpecs name must match its key.
                      Both forms can be mixed.
@@ -737,7 +737,12 @@ class StreamingWriter:
                                trailing_dims=[TrailingDim("freq", unit="Hz", values=freqs)])}
         chunk_size:  number of samples per chunk along the time axis.
                      Also the buffer size — flush() is called automatically
-                     once this many samples have been buffered.
+                     once this many samples have been buffered. Readouts
+                     larger than MAX_CHUNK_BYTES per sample are chunked one
+                     sample at a time and inside the sample instead.
+        max_buffer_bytes: flush() is also called once the buffered samples
+                     take this many bytes (default 256 MB), so large readouts
+                     such as volumes are not held chunk_size at a time.
         dtype:       numpy dtype for all data arrays (default "float32").
         tags:        free-form tags written to metadata on close().
         overwrite:   if True, an existing vault at root will be overwritten.
@@ -746,6 +751,7 @@ class StreamingWriter:
     root: str | Path
     readouts: dict[str, tuple | ReadoutSpecs]
     chunk_size: int = 256
+    max_buffer_bytes: int = 256 * 1024 * 1024
     dtype: str = "float32"
     tags: list[str] = field(default_factory=list)
     overwrite: bool = False
@@ -754,6 +760,7 @@ class StreamingWriter:
     _buf_time: list = field(init=False, default_factory=list)
     _buf_data: dict = field(init=False, default_factory=dict)
     _trailing: dict = field(init=False, default_factory=dict)
+    _buf_bytes: int = field(init=False, default=0)
 
     def __post_init__(self):
         for name, r in self.readouts.items():
@@ -763,6 +770,7 @@ class StreamingWriter:
             name: tuple(r.shape or ()) if isinstance(r, ReadoutSpecs) else tuple(r)
             for name, r in self.readouts.items()
         }
+        kinds = {name: _dims.readout_kind(len(t)) for name, t in self._trailing.items()}  # >4-D raises
 
         self.root = Path(self.root)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -781,12 +789,14 @@ class StreamingWriter:
         )
 
         manifest = []
+        itemsize = np.dtype(self.dtype).itemsize
         for name, trailing in self._trailing.items():
             spec = self.readouts[name]
+            inner = _split_readout(trailing, itemsize)
             self.vault.create_array(
                 name=name,
                 shape=(0,) + trailing,
-                chunks=(self.chunk_size,) + trailing,
+                chunks=(self.chunk_size,) + trailing if inner is None else (1,) + inner,
                 dtype=self.dtype,
                 dimension_names=_readout_dims(name, spec, [_dims.TIME_DIM], len(trailing)),
                 attributes=_dims.array_attrs(getattr(spec, "unit", None), "_time"),
@@ -797,24 +807,27 @@ class StreamingWriter:
                 manifest.append(_readout_manifest(spec))
             else:
                 manifest.append({
-                    "name": name, "kind": ("scalar", "trace", "image")[min(len(trailing), 2)],
+                    "name": name, "kind": kinds[name],
                     "shape": list(trailing), "unit": None, "trailing_dims": [],
                 })
         self.vault.attrs["zarro"] = {"version": 2, "kind": "monitor", "axes": [], "readouts": manifest}
 
     def append(self, data: dict, timestamp: float = None):
-        """Buffer one sample. Flushes to disk automatically when chunk_size is reached.
+        """Buffer one sample. Flushes to disk automatically when chunk_size samples or
+        max_buffer_bytes are buffered.
 
         Args:
-            data:      dict mapping readout name to value (scalar, 1-D, or 2-D array).
+            data:      dict mapping readout name to value (scalar or 1-D to 4-D array).
             timestamp: Unix timestamp for this sample. Defaults to datetime.now().
         """
         if timestamp is None:
             timestamp = datetime.now().timestamp()
         self._buf_time.append(timestamp)
         for name, value in data.items():
-            self._buf_data[name].append(np.asarray(value, dtype=self.dtype))
-        if len(self._buf_time) >= self.chunk_size:
+            sample = np.asarray(value, dtype=self.dtype)
+            self._buf_data[name].append(sample)
+            self._buf_bytes += sample.nbytes
+        if len(self._buf_time) >= self.chunk_size or self._buf_bytes >= self.max_buffer_bytes:
             self.flush()
 
     def flush(self):
@@ -836,6 +849,7 @@ class StreamingWriter:
             arr[n_old:n_total] = np.stack(samples)
 
         self._count = n_total
+        self._buf_bytes = 0
         self._buf_time = []
         self._buf_data = {name: [] for name in self.readouts}
 

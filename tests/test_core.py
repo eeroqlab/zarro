@@ -14,6 +14,7 @@ import pytest
 import yaml
 import zarr
 
+import zarro.core as zcore
 from zarro.core import (
     AxisSpecs,
     ControlVar,
@@ -26,6 +27,7 @@ from zarro.core import (
     TrailingDim,
     WriteType,
     ZarrWriter,
+    _split_readout,
     compute_sharding,
     encode_value,
     serialize,
@@ -896,9 +898,15 @@ class TestStreamingWriterSpecs:
         m = {r["name"]: r for r in self._attrs(tmp_path)["zarro"]["readouts"]}
         assert m["v"]["unit"] == "V" and m["raw"]["unit"] is None and m["raw"]["kind"] == "trace"
 
-    def test_tuple_path_still_accepts_3d_shape(self, tmp_path):
-        StreamingWriter(root=tmp_path, readouts={"vol": (2, 2, 2)})
-        assert self._attrs(tmp_path)["zarro"]["readouts"][0]["kind"] == "image"
+    def test_tuple_kinds_inferred_up_to_4d(self, tmp_path):
+        StreamingWriter(root=tmp_path, readouts={"vol": (2, 2, 2), "arr": (2, 2, 2, 2)})
+        kinds = [r["kind"] for r in self._attrs(tmp_path)["zarro"]["readouts"]]
+        assert kinds == ["volume", "array"]
+
+    def test_tuple_5d_raises(self, tmp_path):
+        with pytest.raises(ValueError, match="at most 4 dims"):
+            StreamingWriter(root=tmp_path, readouts={"x": (2, 2, 2, 2, 2)})
+        assert not (tmp_path / "vault.zarr").exists()
 
 
 # ===========================================================================
@@ -1154,3 +1162,129 @@ class TestExperimentID:
         for expected in (1, 2, 3):
             assert eid.next_id() == expected
             ZarrWriter(root=eid.next_dir(), schema=schema, initialize_arrays=True)
+
+
+# ===========================================================================
+# VOLUME (3-D) and ARRAY (4-D) readouts, and the large-readout layout
+# ===========================================================================
+
+
+def make_grid_schema(readout, writetype="pointwise", grid=(3, 4)):
+    axes = [AxisSpecs([ControlVar(f"c{i}", np.arange(float(n)))]) for i, n in enumerate(grid)]
+    return MeasurementSchema(control=axes, readout=[readout], writetype=writetype)
+
+
+class TestReadoutKinds:
+
+    def test_volume_needs_3d(self):
+        ReadoutSpecs("v", DataKind.VOLUME, shape=(2, 3, 4))
+        with pytest.raises(ValueError, match="needs a 3-D shape"):
+            ReadoutSpecs("v", DataKind.VOLUME, shape=(2, 3))
+
+    def test_array_needs_exactly_4d(self):
+        ReadoutSpecs("a", "array", shape=(2, 3, 4, 5))
+        with pytest.raises(ValueError, match="needs a 4-D shape"):
+            ReadoutSpecs("a", DataKind.ARRAY, shape=(2, 3, 4))
+        with pytest.raises(ValueError, match="needs a 4-D shape"):
+            ReadoutSpecs("a", DataKind.ARRAY, shape=(2, 2, 2, 2, 2))
+
+    def test_trailing_dims_up_to_4(self):
+        dims = [TrailingDim(n) for n in ("component", "g1", "g2", "freq")]
+        r = ReadoutSpecs("a", DataKind.ARRAY, shape=(2, 3, 4, 5), trailing_dims=dims)
+        assert [td.name for td in r.trailing_dims] == ["component", "g1", "g2", "freq"]
+
+
+class TestSplitReadout:
+
+    @pytest.mark.parametrize("trailing, expected", [
+        ((), None),
+        ((1601,), None),
+        ((100, 100, 1601), (1, 100, 1601)),             # gate x gate x freq: one gate1 row
+        ((2, 100, 1601), (1, 100, 1601)),               # I/Q x gate x freq: one component
+        ((2, 100, 100, 1601), (1, 1, 100, 1601)),
+        ((300_000,), (300_000,)),                       # a long trace is never split
+        ((4096, 4096), (1, 4096)),                      # large camera frame: row chunks
+    ])
+    def test_default_limit(self, trailing, expected):
+        assert _split_readout(trailing, 4) == expected
+
+
+class TestLargeReadoutLayout:
+
+    @pytest.fixture(autouse=True)
+    def small_limit(self, monkeypatch):
+        monkeypatch.setattr(zcore, "MAX_CHUNK_BYTES", 1000)
+
+    @pytest.mark.parametrize("writetype", ["pointwise", "tracewise", "imagewise", "all"])
+    def test_volume_one_shard_per_point(self, tmp_path, writetype):
+        spec = ReadoutSpecs("S", DataKind.VOLUME, shape=(5, 6, 50))   # 6000 B per point
+        w = ZarrWriter(root=tmp_path, schema=make_grid_schema(spec, writetype),
+                       overwrite=True, initialize_arrays=True)
+        a = w.vault["S"]
+        assert a.shards == (1, 1, 5, 6, 50)
+        assert a.chunks == (1, 1, 1, 1, 50)                          # (1, 6, 50) = 1200 B > 1000
+
+    def test_large_image_and_trace_get_the_rule_too(self, tmp_path):
+        schema = MeasurementSchema(
+            control=[AxisSpecs([ControlVar("c", np.arange(3.0))])],
+            readout=[ReadoutSpecs("img", DataKind.IMAGE, shape=(40, 50)),
+                     ReadoutSpecs("tr", DataKind.TRACE, shape=(500,)),
+                     ReadoutSpecs("small", DataKind.TRACE, shape=(10,))],
+            writetype=WriteType.TRACEWISE)
+        w = ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
+        assert (w.vault["img"].shards, w.vault["img"].chunks) == ((1, 40, 50), (1, 1, 50))
+        assert (w.vault["tr"].shards, w.vault["tr"].chunks) == ((1, 500), (1, 500))
+        assert w.vault["small"].chunks == (3, 10)                     # unchanged rule
+
+    @pytest.mark.parametrize("writetype", ["pointwise", "tracewise", "all"])
+    def test_round_trip(self, tmp_path, writetype):
+        spec = ReadoutSpecs("S", DataKind.VOLUME, shape=(5, 6, 50))
+        w = ZarrWriter(root=tmp_path, schema=make_grid_schema(spec, writetype),
+                       overwrite=True, initialize_arrays=True)
+        data = np.random.default_rng(0).random((3, 4, 5, 6, 50)).astype(np.float32)
+        if writetype == "pointwise":
+            for i in range(3):
+                for j in range(4):
+                    w.write_point((i, j), {"S": data[i, j]})
+        elif writetype == "tracewise":
+            for i in range(3):
+                w.write_trace((i,), {"S": data[i]})
+        else:
+            w.write_all({"S": data})
+        np.testing.assert_array_equal(w.vault["S"][...], data)
+
+    def test_array_4d_round_trip(self, tmp_path):
+        spec = ReadoutSpecs("A", DataKind.ARRAY, shape=(2, 3, 4, 50))
+        w = ZarrWriter(root=tmp_path, schema=make_grid_schema(spec, grid=(2,)),
+                       overwrite=True, initialize_arrays=True)
+        data = np.random.default_rng(1).random((2, 2, 3, 4, 50)).astype(np.float32)
+        w.write_all({"A": data})
+        assert w.vault["A"].chunks == (1, 1, 1, 4, 50)                # (1, 1, 4, 50) = 800 B
+        np.testing.assert_array_equal(w.vault["A"][...], data)
+
+
+class TestStreamingWriterLarge:
+
+    def test_large_readout_chunked_per_sample(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(zcore, "MAX_CHUNK_BYTES", 1000)
+        sw = StreamingWriter(root=tmp_path, readouts={
+            "V": ReadoutSpecs("V", DataKind.VOLUME, shape=(5, 6, 50)), "x": ()}, chunk_size=8)
+        assert sw.vault["V"].chunks == (1, 1, 1, 50)
+        assert sw.vault["x"].chunks == (8,)
+        vols = np.random.default_rng(2).random((3, 5, 6, 50)).astype(np.float32)
+        for v in vols:
+            sw.append({"V": v, "x": 1.0})
+        sw.close()
+        np.testing.assert_array_equal(sw.vault["V"][...], vols)
+
+    def test_flushes_by_buffered_bytes(self, tmp_path):
+        sample = np.ones((10, 10), dtype=np.float32)                  # 400 B
+        sw = StreamingWriter(root=tmp_path, readouts={"img": (10, 10)}, chunk_size=100,
+                             max_buffer_bytes=1200)
+        for _ in range(2):
+            sw.append({"img": sample})
+        assert sw.vault["img"].shape[0] == 0                          # 800 B buffered
+        sw.append({"img": sample})
+        assert sw.vault["img"].shape[0] == 3                          # 1200 B: flushed
+        sw.append({"img": sample})
+        assert sw.vault["img"].shape[0] == 3

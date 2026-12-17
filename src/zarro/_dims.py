@@ -12,6 +12,21 @@ Shared by the writers (core.py) and upgrade_vault (reader.py) so both apply the 
 TIME_DIM = "time"
 TIME_UNITS = "s (unix epoch)"
 
+# Readout kind by number of trailing dims (DataKind values); one kind per shape length.
+KINDS = ("scalar", "trace", "image", "volume", "array")
+
+
+def readout_kind(ndim: int) -> str:
+    """Kind of a readout with *ndim* trailing dims; ValueError above 4-D."""
+    if not 0 <= ndim < len(KINDS):
+        raise ValueError(f"readouts have at most {len(KINDS) - 1} dims (array), got {ndim}")
+    return KINDS[ndim]
+
+
+def generic_trailing(n: int) -> list[str]:
+    """Names for n unnamed trailing dims: sample / row, col / dim0, dim1, ..."""
+    return {1: ["sample"], 2: ["row", "col"]}.get(n, [f"dim{i}" for i in range(n)])
+
 
 def grid_dims(axes: list[list[str]]) -> list[str]:
     """One name per grid dim, from the variable names on each axis (in axis order)."""
@@ -26,8 +41,7 @@ def coordinates_attr(axes: list[list[str]]) -> str | None:
 
 def trailing_dims(readout: str, names, n: int) -> list[str]:
     """Names of a readout's n trailing dims: its named dims, then generic ones."""
-    generic = {1: ["sample"], 2: ["row", "col"]}.get(n, [f"dim{i}" for i in range(n)])
-    return [f"{readout}.{d}" for d in (list(names) + generic[len(names):])[:n]]
+    return [f"{readout}.{d}" for d in (list(names) + generic_trailing(n)[len(names):])[:n]]
 
 
 def generic_dims(name: str, ndim: int) -> list[str]:

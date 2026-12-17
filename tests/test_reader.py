@@ -1907,3 +1907,143 @@ class TestUpgradeVault:
         ds = open_plain(tmp_path)
         assert ds["lockin"].dims == ("time", "lockin.component")
         assert "_time" in ds["lockin"].coords
+
+
+# ===========================================================================
+# VOLUME (3-D) and ARRAY (4-D) readouts
+# ===========================================================================
+
+G1 = np.linspace(-1, 1, 4)
+G2 = np.linspace(0, 2, 5)
+VF = np.linspace(4e9, 8e9, 6)
+
+
+def make_volume_vault(tmp_path, n_written=3):
+    """1-D power sweep with gate x gate x freq, I/Q x gate x freq and I/Q x gate x gate x freq readouts."""
+    power = ControlVar("power", np.array([-30.0, -20.0, -10.0]), unit="dBm")
+    gate = lambda n, v: TrailingDim(n, unit="V", values=v)
+    freq = TrailingDim("freq", unit="Hz", values=VF)
+    iq = TrailingDim("component", values=["I", "Q"])
+    schema = MeasurementSchema(
+        control=[AxisSpecs([power])],
+        readout=[
+            ReadoutSpecs("S21", DataKind.VOLUME, shape=(4, 5, 6), unit="dB",
+                         trailing_dims=[gate("gate1", G1), gate("gate2", G2), freq]),
+            ReadoutSpecs("IQ", DataKind.VOLUME, shape=(2, 5, 6), unit="V",
+                         trailing_dims=[iq, gate("gate", G2), freq]),
+            ReadoutSpecs("IQ4", DataKind.ARRAY, shape=(2, 4, 5, 6), unit="V",
+                         trailing_dims=[iq, gate("gate1", G1), gate("gate2", G2), freq]),
+        ],
+    )
+    rng = np.random.default_rng(5)
+    data = {"S21": rng.random((3, 4, 5, 6)), "IQ": rng.random((3, 2, 5, 6)),
+            "IQ4": rng.random((3, 2, 4, 5, 6))}
+    data = {k: v.astype(np.float32) for k, v in data.items()}
+    w = ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
+    for i in range(n_written):
+        w.write_point((i,), {k: v[i] for k, v in data.items()})
+    w.write_metadata()
+    return data
+
+
+class TestVolumeReadouts:
+
+    def test_kinds_and_shapes(self, tmp_path):
+        make_volume_vault(tmp_path)
+        v = Vault(tmp_path)
+        assert v.readouts["S21"].kind == "volume" and v.readouts["S21"].shape == (4, 5, 6)
+        assert v.readouts["IQ4"].kind == "array"
+        assert v.readouts["IQ"].trailing_dims == ("component", "gate", "freq")
+
+    def test_component_selection_first_position(self, tmp_path):
+        data = make_volume_vault(tmp_path)
+        v = Vault(tmp_path)
+        np.testing.assert_array_equal(v.read("IQ", component="Q"), data["IQ"][:, 1])
+        np.testing.assert_array_equal(v.values("IQ4", component="I"), data["IQ4"][:, 0])
+        assert v.read("IQ", (1,), component="I").shape == (5, 6)
+
+    def test_to_xarray(self, tmp_path):
+        data = make_volume_vault(tmp_path)
+        v = Vault(tmp_path)
+        da = v.to_xarray("S21")
+        assert da.dims == ("power", "gate1", "gate2", "freq")
+        assert da.coords["gate1"].attrs["units"] == "V" and da.attrs["units"] == "dB"
+        np.testing.assert_array_equal(da.coords["freq"].values, VF)
+        iq = v.to_xarray("IQ4")
+        assert iq.dims == ("power", "component", "gate1", "gate2", "freq")
+        np.testing.assert_array_equal(iq.sel(component="Q").values, data["IQ4"][:, 1])
+        assert v.to_xarray("IQ", component="I").dims == ("power", "gate", "freq")
+
+    def test_plain_xarray(self, tmp_path):
+        data = make_volume_vault(tmp_path)
+        ds = open_plain(tmp_path)
+        assert ds["S21"].dims == ("power", "S21.gate1", "S21.gate2", "S21.freq")
+        assert ds["IQ4"].dims == ("power", "IQ4.component", "IQ4.gate1", "IQ4.gate2", "IQ4.freq")
+        np.testing.assert_array_equal(ds["IQ"].sel({"IQ.component": "Q"}).values, data["IQ"][:, 1])
+
+    def test_snapshot(self, tmp_path, capsys):
+        make_volume_vault(tmp_path)
+        Vault(tmp_path).snapshot()
+        out = capsys.readouterr().out
+        assert "volume" in out and "array" in out
+        assert "component[I, Q], gate (V), freq (Hz)" in out
+
+    def test_unnamed_3d_tuple_gets_generic_names(self, tmp_path):
+        sw = StreamingWriter(root=tmp_path, readouts={"V": (2, 3, 4)})
+        sw.append({"V": np.ones((2, 3, 4))}, timestamp=1.0)
+        sw.close()
+        v = Vault(tmp_path)
+        assert v.readouts["V"].kind == "volume"
+        assert v.to_xarray("V").dims == ("time", "dim0", "dim1", "dim2")
+        assert open_plain(tmp_path)["V"].dims == ("time", "V.dim0", "V.dim1", "V.dim2")
+
+    def test_upgrade_vault(self, tmp_path):
+        from zarro import upgrade_vault
+        make_volume_vault(tmp_path)
+        make_old_style(tmp_path)
+        upgrade_vault(tmp_path)
+        assert open_plain(tmp_path)["IQ"].dims == ("power", "IQ.component", "IQ.gate", "IQ.freq")
+
+
+class TestWrittenMaskLargeReadouts:
+
+    def test_partial_volume_run(self, tmp_path, monkeypatch):
+        import zarro.core as zcore
+        monkeypatch.setattr(zcore, "MAX_CHUNK_BYTES", 100)     # large-readout layout
+        make_volume_vault(tmp_path, n_written=2)
+        v = Vault(tmp_path)
+        assert v._group["S21"].shards is not None
+        for name in ("S21", "IQ", "IQ4"):
+            np.testing.assert_array_equal(v.written_mask(name), [True, True, False])
+        assert np.isnan(v.values("S21")[2]).all()
+
+    def test_reads_one_value_per_point(self, tmp_path, monkeypatch):
+        make_volume_vault(tmp_path, n_written=2)
+        v = Vault(tmp_path)
+        seen = []
+        getitem = zarr.Array.__getitem__
+
+        def spy(self, selection):
+            seen.append(selection)
+            return getitem(self, selection)
+
+        monkeypatch.setattr(zarr.Array, "__getitem__", spy)
+        v.written_mask("IQ4")
+        assert seen == [(Ellipsis, 0, 0, 0, 0)]
+
+
+class TestGridRoles:
+
+    def test_no_volume_role_for_4d_sweep(self, tmp_path):
+        axes = [AxisSpecs([ControlVar(n, np.arange(2.0))]) for n in "abcd"]
+        schema = MeasurementSchema(control=axes, readout=[ReadoutSpecs("x", DataKind.SCALAR)])
+        ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
+        v = Vault(tmp_path)
+        assert v.dim_names == ["dim0", "frame", "step", "sweep"]
+        assert "4D sweep" in repr(v)
+
+    def test_3d_sweep_label_unchanged(self, tmp_path):
+        axes = [AxisSpecs([ControlVar(n, np.arange(2.0))]) for n in "abc"]
+        schema = MeasurementSchema(control=axes, readout=[ReadoutSpecs("x", DataKind.SCALAR)])
+        ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
+        assert "3D frame sweep" in repr(Vault(tmp_path))

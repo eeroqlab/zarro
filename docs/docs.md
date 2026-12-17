@@ -26,6 +26,7 @@ A comprehensive guide to the `zarro` package for structured experimental data sa
    - [TRACE readouts](#52-trace-readouts)
    - [IMAGE readouts](#53-image-readouts)
    - [Mixed readouts](#54-mixed-readouts)
+   - [VOLUME and ARRAY readouts](#55-volume-and-array-readouts)
 6. [Metadata](#6-metadata)
    - [write_metadata](#61-write_metadata)
    - [write_yaml](#62-write_yaml)
@@ -89,6 +90,10 @@ define schema → create writer → run sweep loop → write metadata
 | `DataKind.SCALAR` | Single number | `()` — a scalar |
 | `DataKind.TRACE` | 1-D array | `(N,)` — e.g. a frequency sweep |
 | `DataKind.IMAGE` | 2-D array | `(H, W)` — e.g. a detector frame |
+| `DataKind.VOLUME` | 3-D array | e.g. `(gate1, gate2, freq)` or `(component, gate, freq)` |
+| `DataKind.ARRAY` | 4-D array | e.g. `(component, gate1, gate2, freq)` |
+
+Each number of dimensions has exactly one kind, so a plain shape tuple (StreamingWriter) or an older vault is labelled by its length: 0 scalar, 1 trace, 2 image, 3 volume, 4 array.  Readouts with more than 4 dimensions are not supported (`ValueError`).
 
 ```python
 from zarro import DataKind
@@ -96,6 +101,8 @@ from zarro import DataKind
 DataKind.SCALAR  # "scalar"
 DataKind.TRACE   # "trace"
 DataKind.IMAGE   # "image"
+DataKind.VOLUME  # "volume"
+DataKind.ARRAY   # "array"
 ```
 
 ### 2.2 WriteType
@@ -253,7 +260,7 @@ camera_spec = ReadoutSpecs("camera", DataKind.IMAGE, shape=(480, 640), unit="cou
 | Parameter | Type | Description |
 |---|---|---|
 | `name` | `str` | Array key in vault |
-| `kind` | `DataKind` | SCALAR, TRACE, or IMAGE |
+| `kind` | `DataKind` | SCALAR, TRACE, IMAGE, VOLUME or ARRAY |
 | `unit` | `str` | Physical unit of the readout's data |
 | `shape` | `tuple[int, ...]` | **Required** for TRACE and IMAGE: trailing dimension sizes |
 | `trailing_dims` | `list[TrailingDim]` | Names, coordinates and units of the trailing axes, outermost first (see below) |
@@ -277,7 +284,7 @@ camera_spec = ReadoutSpecs("camera", DataKind.IMAGE, shape=(480, 640), unit="cou
 A dimension named `"component"` with string labels enables `component=` selection on read ([§8.4](#84-reading-data-arrays)).  It can sit at any position among the trailing axes.
 
 **Validation** — `TrailingDim` and `ReadoutSpecs` check themselves when created and raise:
-- `ValueError` for a `kind`/`shape` mismatch (SCALAR needs no shape, TRACE a 1-D shape, IMAGE a 2-D shape)
+- `ValueError` for a `kind`/`shape` mismatch (SCALAR needs no shape, TRACE a 1-D shape, IMAGE 2-D, VOLUME 3-D, ARRAY 4-D)
 - `ValueError` for more `trailing_dims` than trailing axes (fewer is allowed; the rest get generic names), or duplicate names
 - `ValueError` for `values` or `data_units` whose length differs from the axis size, non-1-D `values`, an empty `name`, or `unit` and `data_units` both given
 - `TypeError` for an entry that is not a `TrailingDim`, or an unknown `TrailingDim` argument
@@ -525,6 +532,54 @@ schema = MeasurementSchema(
 
 In `write_point()`, supply whichever readouts were measured at that point; you do not have to provide all of them in a single call.
 
+### 5.5 VOLUME and ARRAY readouts
+
+Use these when the instrument returns a whole 3-D or 4-D block per sweep point, for example a gate × gate × frequency map from a fast DAQ.  If your script steps the gates and the instrument returns one trace each time, make the gates control axes and use a TRACE readout instead ([§3.2](#32-axisspecs)): you get progress tracking and small writes for free.
+
+```python
+from zarro import (ZarrWriter, MeasurementSchema, AxisSpecs, ControlVar,
+                   ReadoutSpecs, TrailingDim, DataKind, open_vault)
+
+power = ControlVar("power", np.array([-30.0, -20.0, -10.0]), unit="dBm")
+g1, g2 = np.linspace(-1, 1, 100), np.linspace(-0.5, 0.5, 100)
+freqs = np.linspace(4e9, 8e9, 1601)
+
+# gate x gate x freq per point (~64 MB as float32); keep freq last so each spectrum is contiguous
+s21_volume = ReadoutSpecs("S21", DataKind.VOLUME, shape=(100, 100, 1601), unit="dB",
+                          trailing_dims=[TrailingDim("gate1", unit="V", values=g1),
+                                         TrailingDim("gate2", unit="V", values=g2),
+                                         TrailingDim("freq", unit="Hz", values=freqs)])
+
+# I/Q x gate x freq per point: I and Q share a unit, so it goes on the readout
+iq_volume = ReadoutSpecs("IQ", DataKind.VOLUME, shape=(2, 100, 1601), unit="V",
+                         trailing_dims=[TrailingDim("component", values=["I", "Q"]),
+                                        TrailingDim("gate", unit="V", values=g1),
+                                        TrailingDim("freq", unit="Hz", values=freqs)])
+
+# I/Q x gate x gate x freq per point (~128 MB): 4-D
+iq_array = ReadoutSpecs("IQ4", DataKind.ARRAY, shape=(2, 100, 100, 1601), unit="V",
+                        trailing_dims=[TrailingDim("component", values=["I", "Q"]),
+                                       TrailingDim("gate1", unit="V", values=g1),
+                                       TrailingDim("gate2", unit="V", values=g2),
+                                       TrailingDim("freq", unit="Hz", values=freqs)])
+
+schema = MeasurementSchema(control=[AxisSpecs([power])], readout=[iq_volume])
+writer = ZarrWriter(root="./data/iq_volume", schema=schema, overwrite=True, initialize_arrays=True)
+for i in range(power.length):
+    writer.write_point((i,), {"IQ": np.random.rand(2, 100, 1601)})   # instrument block
+writer.write_metadata()
+
+run = open_vault("./data/iq_volume")
+run.read("IQ", (0,), component="I").shape     # (100, 1601): one point, I only
+run.to_xarray("IQ").dims                      # ('power', 'component', 'gate', 'freq')
+```
+
+`component=` selection, `to_xarray`, plain xarray ([§6.5](#65-opening-vaults-without-zarro-xarray-qimchi)) and `snapshot` work the same as for traces and images.  Unnamed trailing dims are called `dim0, dim1, …`.
+
+**Storage.**  A readout larger than 1 MiB per point gets its own shard file per grid point, chunked inside the readout ([§13](#13-sharding-and-performance)).  For the shapes above a chunk is one gate row or one component, `(1, 100, 1601)` ≈ 640 KB, so reading one spectrum reads 640 KB and reading one point reads one file.
+
+**Memory.**  `run.values(...)`, `run.to_xarray(...)` and tools such as qimchi load the whole readout: a 5 × 5 sweep of 64 MB volumes is 1.6 GB.  To look at a single point, use `run.read(name, (i, j))`.
+
 ---
 
 ## 6. Metadata
@@ -729,7 +784,7 @@ S21      trace   (1601,)  V     time (s)
 
 The `dims` column lists each readout's trailing dims in axis order: the dim's `unit` in parentheses, and string labels in brackets with their `data_units`, e.g. `component[mag (dB), phase (deg)], freq (Hz)`.  Readouts without trailing dims show `—`.
 
-Dimension roles — `sweep` (innermost / fastest), `step`, `frame`, `volume` (slowest) — appear in the header (the outermost role, e.g. `2D step sweep`) and in the axis table's role column.  A 3D sweep reads `3D frame sweep`.
+Dimension roles — `sweep` (innermost / fastest), `step`, `frame`, then `dim0`, `dim1`, … for the slowest dims of 4-D and larger sweeps — appear in the header (the outermost role, e.g. `2D step sweep`) and in the axis table's role column.  A 3D sweep reads `3D frame sweep`, a 4D sweep `4D sweep`.
 
 For a **monitor** run the control-axes block is replaced by `Time axis: N samples`.
 
@@ -914,9 +969,12 @@ mask = run.written_mask("S21_mag", order=my_order_array)
 
 **How it works:**
 
-- Float readouts written by this version have fill value NaN: a point is
-  written when any of its values is not NaN.  This is exact, a genuine 0.0
-  included.
+- Float readouts written by this version have fill value NaN.  Every write
+  stores a whole readout, so a point is written when the first value of its
+  readout is not NaN.  Only that value is read, one chunk per point, so the
+  mask stays cheap for 64 MB volumes.  A genuine 0.0 counts as written; a
+  readout whose first value is a genuine NaN looks unwritten unless a later
+  point was written.
 - Older vaults (and integer readouts) have fill value 0.0, and zarr does not
   store chunks equal to it, so the mask is an estimate:
   - **Scalar** readouts are stored in plain chunks: a point is written when its
@@ -1165,7 +1223,7 @@ while instrument.is_running():
     })
 ```
 
-Each call to `append()` buffers the sample in memory. When the buffer reaches `chunk_size` samples, `flush()` is called automatically — resizing the Zarr arrays and writing the batch in one operation.
+Each call to `append()` buffers the sample in memory. When the buffer reaches `chunk_size` samples, or holds `max_buffer_bytes` (default 256 MB), `flush()` is called automatically — resizing the Zarr arrays and writing the batch in one operation.  The byte limit keeps large readouts such as volumes from piling up `chunk_size` at a time; readouts larger than 1 MiB per sample are also stored one sample per chunk, chunked inside the sample ([§13](#13-sharding-and-performance)).
 
 You do not have to supply every readout on every call. Readouts omitted from a call are simply not written for that sample, leaving zeros in the pre-allocated region. For sparse acquisition, supply all readouts each call and use `_time` to align them later.
 
@@ -1306,7 +1364,7 @@ da = run.to_xarray("S21")                 # dims ("time", "freq"), da.attrs["uni
 run.values("lockin_xy", component="X")    # shape (n_samples,)
 ```
 
-The same rules as `ZarrWriter` apply ([§3.3](#33-readoutspecs)): `TrailingDim` values are stored as `{readout}.{dim}` arrays in `vault.zarr` (numbers or string labels), string labels are also kept in the manifest, and `data_units` only there.  Every array has a leading `time` dim for plain xarray ([§6.5](#65-opening-vaults-without-zarro-xarray-qimchi)).  The manifest is written when the writer is created, so units and labels are available even while the run is still open.  Shape and kind are validated when the `ReadoutSpecs` is created; a `ReadoutSpecs` whose name differs from its dict key raises `ValueError`.  Plain tuples are not validated beyond their shape and are inferred as scalar / trace / image by length.
+The same rules as `ZarrWriter` apply ([§3.3](#33-readoutspecs)): `TrailingDim` values are stored as `{readout}.{dim}` arrays in `vault.zarr` (numbers or string labels), string labels are also kept in the manifest, and `data_units` only there.  Every array has a leading `time` dim for plain xarray ([§6.5](#65-opening-vaults-without-zarro-xarray-qimchi)).  The manifest is written when the writer is created, so units and labels are available even while the run is still open.  Shape and kind are validated when the `ReadoutSpecs` is created; a `ReadoutSpecs` whose name differs from its dict key raises `ValueError`.  Plain tuples are not validated beyond their shape and are inferred as scalar / trace / image / volume / array by length; more than 4 dimensions raises `ValueError`.
 
 ---
 
@@ -1330,6 +1388,20 @@ num_shards = total_bytes // target_file_size_bytes
 ```
 
 `total_bytes` uses the `dtype` of the readout data arrays only.  Control-variable coordinate arrays (always float64) are small, are not sharded, and are not part of the estimate.
+
+**Large readouts.**  When one point's readout is larger than `MAX_CHUNK_BYTES` (1 MiB, a constant in `zarro.core`), whatever the `writetype`:
+
+- shard = one grid point's whole readout, so each point is one file;
+- chunk = the readout split along its leading axes until a chunk is at most 1 MiB; the last axis is never split.
+
+| Readout (float32) | Shard (per point) | Chunk |
+|---|---|---|
+| `(100, 100, 1601)` gate × gate × freq | 64 MB | `(1, 100, 1601)` ≈ 640 KB |
+| `(2, 100, 1601)` I/Q × gate × freq | 1.3 MB | `(1, 100, 1601)` ≈ 640 KB |
+| `(2, 100, 100, 1601)` I/Q × gate × gate × freq | 128 MB | `(1, 1, 100, 1601)` ≈ 640 KB |
+| `(4096, 4096)` camera frame | 64 MB | `(1, 4096)` = 16 KB |
+
+Without this rule TRACEWISE, IMAGEWISE and ALL would put several points' readouts in one chunk, which for volumes means gigabyte chunks.  Readouts up to 1 MiB per point keep the layout described above.  StreamingWriter uses the same rule with one sample per chunk.
 
 Tune `target_file_size_bytes` to match your storage system:
 - Local NVMe SSD → 1–5 MB
@@ -1355,6 +1427,8 @@ writer = ZarrWriter(
 DataKind.SCALAR   # single value per point
 DataKind.TRACE    # 1-D array per point
 DataKind.IMAGE    # 2-D array per point
+DataKind.VOLUME   # 3-D array per point
+DataKind.ARRAY    # 4-D array per point
 ```
 
 ### WriteType
@@ -1490,6 +1564,7 @@ StreamingWriter(
     root: str | Path,
     readouts: dict[str, tuple | ReadoutSpecs],   # name -> trailing shape, or a ReadoutSpecs (name must match the key)
     chunk_size: int = 256,
+    max_buffer_bytes: int = 256 * 1024 * 1024,   # also flush once this many bytes are buffered
     dtype: str = "float32",     # readout data arrays; "_time" is always float64
     tags: list[str] = [],
     overwrite: bool = False,
@@ -1597,7 +1672,7 @@ Variables on a multi-control axis share the same ``dim`` value.
 @dataclass(frozen=True)
 class Readout:
     name: str
-    kind: str                           # "scalar" | "trace" | "image"
+    kind: str                           # "scalar" | "trace" | "image" | "volume" | "array"
     shape: tuple[int, ...]              # trailing shape; () for scalar
     unit: str | list[str] | None        # a list only in vaults from older versions
     trailing_dims: tuple[str, ...]      # ordered dim names, e.g. ("freq",) or ("component", "freq")

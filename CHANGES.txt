@@ -1,6 +1,37 @@
 CHANGES
 =======
 
+[2026-12-16]
+- core: new readout kinds DataKind.VOLUME (3-D per point, e.g. gate x gate x freq or
+  component x gate x freq) and DataKind.ARRAY (4-D, e.g. I/Q x gate x gate x freq).
+  ReadoutSpecs validates VOLUME = 3-D and ARRAY = exactly 4-D; more than 4 dims is not supported.
+  Plain shape tuples (StreamingWriter) and older vaults are labelled by length
+  (0 scalar ... 3 volume, 4 array; a 3-D tuple was "image" before); 5+-D tuples raise ValueError.
+- core: ZarrWriter uses one N-D code path for all readout kinds (the TRACE/IMAGE branches of
+  _init_data_arrays and _get_shard_shape differed only in the number of trailing dims).
+  Chunk and shard shapes of readouts up to 1 MiB per point are unchanged (checked against
+  the previous version for scalar/trace/image across all write types).
+- core: readouts larger than MAX_CHUNK_BYTES (1 MiB) per point: one shard file per grid point,
+  chunked inside the readout along its leading axes (last axis never split), whatever the
+  writetype; e.g. float32 (100, 100, 1601) -> 64 MB shard, (1, 100, 1601) chunks of 640 KB.
+  Also applies to large images/traces, which before were one chunk per point, per row
+  (TRACEWISE) or for the whole array (ALL).
+- core: StreamingWriter applies the same large-readout chunking (one sample per chunk) and
+  has a new max_buffer_bytes (default 256 MB): append() also flushes once that many bytes are
+  buffered, so chunk_size=256 no longer holds 256 volumes in memory.
+- reader: written_mask on NaN-filled readouts reads only the first value of each point's
+  readout (one chunk per point) instead of the whole array; a readout whose first value is a
+  genuine NaN looks unwritten unless a later point was written. Old 0-filled vaults unchanged.
+- reader: to_xarray names 3+ unnamed trailing dims dim0, dim1, ... (it raised before); the same
+  generic names (sample / row, col / dim0...) are used for the zarr dimension_names.
+- reader: the grid role "volume" (4th sweep dim) is gone to avoid confusion with the readout
+  kind; roles are sweep/step/frame, then dim{d}. A 4-D sweep prints "4D sweep".
+- tests: kinds, _split_readout, large-readout layout for every writetype, round trips,
+  StreamingWriter chunking and byte-based flush, VOLUME/ARRAY reading with component= at the
+  first position, to_xarray and plain xarray, written_mask reads, 4-D sweep roles
+- docs: §2.1, §3.3, new §5.5 VOLUME and ARRAY readouts, §8.1, §8.6, §12.3, §12.8, §13
+  large readouts, §14
+
 [2026-11-30]
 - core: vaults open with plain xarray (xr.open_zarr / xr.load_dataset(engine="zarr")), and so
   in qimchi, without zarro. Every array now records dimension_names and units in its zarr.json

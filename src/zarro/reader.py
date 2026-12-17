@@ -38,18 +38,24 @@ from ._runs import ID_NAME, find_runs, list_dirs
 __all__ = ["Axis", "Readout", "Vault", "VaultError", "open_vault", "upgrade_vault"]
 
 
-_DIM_NAMES = ("sweep", "step", "frame", "volume")
+_DIM_NAMES = ("sweep", "step", "frame")   # no "volume": that is a readout kind
 
 
 def _dim_name(d: int, n_dims: int) -> str:
     """Human-readable role name for grid dimension *d* out of *n_dims* total.
 
     The last axis (highest index) is always "sweep", the second-to-last is
-    "step", etc. — matching zarro's writing convention where the innermost
-    loop has the highest axis index.
+    "step", then "frame"; further dims are "dim{d}". This matches zarro's
+    writing convention where the innermost loop has the highest axis index.
     """
     reverse = n_dims - 1 - d
     return _DIM_NAMES[reverse] if reverse < len(_DIM_NAMES) else f"dim{d}"
+
+
+def _sweep_label(ndim: int) -> str:
+    """"1D sweep", "2D step sweep", "3D frame sweep", "4D sweep", ..."""
+    role = _dim_name(0, ndim)   # slowest loop = highest-level name
+    return f"{ndim}D {role} sweep" if 1 < ndim <= len(_DIM_NAMES) else f"{ndim}D sweep"
 
 
 class VaultError(Exception):
@@ -78,7 +84,7 @@ class Readout:
     """One recorded readout. ``shape`` is the trailing shape: ``()`` for a scalar."""
 
     name: str
-    kind: str  # "scalar" | "trace" | "image"
+    kind: str  # "scalar" | "trace" | "image" | "volume" | "array"
     shape: tuple[int, ...]
     unit: str | list[str] | None = None
     trailing_dims: tuple[str, ...] = ()
@@ -96,7 +102,7 @@ def load_yaml(path: Path) -> dict:
 
 
 def _infer_kind(trailing: tuple[int, ...]) -> str:
-    return ("scalar", "trace", "image")[min(len(trailing), 2)]
+    return _dims.readout_kind(len(trailing))
 
 
 def _print_table(rows, headers, title) -> None:
@@ -343,9 +349,11 @@ class Vault:
         If you know the run finished, every point is written and you don't need
         it. Monitor runs are always fully written.
 
-        - Float readouts written by this version have fill value NaN, so a point
-          counts as written when any of its values is not NaN. This is exact,
-          a real ``0.0`` included.
+        - Float readouts written by this version have fill value NaN. Every write
+          stores a whole readout, so a point counts as written when the first
+          value of its readout is not NaN; only that value is read, one chunk per
+          point. A real ``0.0`` counts as written; a readout whose first value is
+          a real NaN looks unwritten unless a later point was written.
         - Older vaults have fill value ``0.0``, and zarr does not store chunks
           equal to it, so the mask is an estimate. Scalars are stored in plain
           chunks: a point counts as written when its chunk file exists. Trace and
@@ -369,9 +377,10 @@ class Vault:
         array = self._group[name]
         fill = array.fill_value
         if array.dtype.kind == "f" and fill is not None and np.isnan(fill):
-            data = np.asarray(array[...])
-            trailing = tuple(range(len(grid), data.ndim))
-            mask = ~np.isnan(data).all(axis=trailing) if trailing else ~np.isnan(data)
+            # every write stores a whole readout, so its first value tells; reading one value
+            # per point touches one chunk per point instead of the whole (possibly GB) array
+            first = (Ellipsis,) + (0,) * (array.ndim - len(grid))
+            mask = ~np.isnan(np.asarray(array[first]))
         elif array.shards is None:
             mask = self._chunk_mask(name, array, grid)
         else:
@@ -492,11 +501,9 @@ class Vault:
             while len(dims) - n_grid < n_trailing:
                 dims.append(f"dim_{len(dims)}")
 
-        # Priority 3: generic fallback
-        elif n_trailing == 1:
-            dims.append("sample")
-        elif n_trailing == 2:
-            dims.extend(["row", "col"])
+        # Priority 3: generic fallback (sample / row, col / dim0, dim1, ...)
+        else:
+            dims.extend(_dims.generic_trailing(n_trailing))
 
         # ── build DataArray ───────────────────────────────────────────────
         da = xr.DataArray(data, dims=dims, coords=coords)
@@ -535,8 +542,7 @@ class Vault:
         tags_str = ", ".join(self.tags) if self.tags else "—"
         ndim = len(self.shape)
         if self.kind == "sweep":
-            outermost = _dim_name(0, ndim)   # slowest loop = highest-level name
-            kind_str = f"{ndim}D {outermost} sweep" if ndim > 1 else "1D sweep"
+            kind_str = _sweep_label(ndim)
         else:
             kind_str = self.kind
 
@@ -596,8 +602,7 @@ class Vault:
         shape = "x".join(map(str, self.shape))
         ndim = len(self.shape)
         if self.kind == "sweep":
-            outermost = _dim_name(0, ndim)
-            kind_str = f"{ndim}D {outermost} sweep" if ndim > 1 else "1D sweep"
+            kind_str = _sweep_label(ndim)
         else:
             kind_str = self.kind
         return f"{type(self).__name__}({self.path.name!r}, {kind_str}, shape={shape})"
