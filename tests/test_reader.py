@@ -821,6 +821,7 @@ class TestFallbacks:
         schema = make_2d_schema()
         ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
         strip_manifest(tmp_path)
+        zarr.open_group(str(tmp_path / "vault.zarr"), mode="r+").attrs.pop("schema")   # older vaults: none at init
         (tmp_path / "metadata.yaml").write_text("[unclosed list")
         with pytest.raises(VaultError):
             Vault(tmp_path)
@@ -2047,3 +2048,157 @@ class TestGridRoles:
         schema = MeasurementSchema(control=axes, readout=[ReadoutSpecs("x", DataKind.SCALAR)])
         ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
         assert "3D frame sweep" in repr(Vault(tmp_path))
+
+
+# ===========================================================================
+# Run outcome (status, started, finished, duration) and scan order
+# ===========================================================================
+
+from datetime import datetime
+
+
+def snake_vault(tmp_path, points, scan="snake", shape=(3, 5)):
+    """2-D scalar sweep written at the given (i, j) positions, in that order, without finishing."""
+    axes = [AxisSpecs([ControlVar(n, np.arange(float(k)))]) for n, k in zip("ab", shape)]
+    schema = MeasurementSchema(control=axes, readout=[ReadoutSpecs("x", DataKind.SCALAR)], scan=scan)
+    w = ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
+    for step, (i, j) in enumerate(points):
+        w.write_point((i, j), {"x": float(step + 1)})
+    return w
+
+
+def runner_order(shape):
+    """Visiting order as orchid's runner produces it: nested loops where axis k > 0 runs
+    backwards while the loop counter of axis k-1 is odd."""
+    order, step = np.empty(shape, dtype=int), 0
+
+    def loop(axis, counters, position):
+        nonlocal step
+        n = shape[axis]
+        backwards = axis > 0 and counters[-1] % 2 == 1
+        for c in range(n):
+            pos = position + ((n - 1 - c) if backwards else c,)
+            if axis == len(shape) - 1:
+                order[pos] = step
+                step += 1
+            else:
+                loop(axis + 1, counters + (c,), pos)
+
+    loop(0, (), ())
+    return order
+
+
+# 3 x 5 snake: row 0 done left to right, row 1 measured from the right, 2 points so far
+SNAKE_POINTS = [(0, j) for j in range(5)] + [(1, 4), (1, 3)]
+SNAKE_MASK = np.array([[1, 1, 1, 1, 1], [0, 0, 0, 1, 1], [0, 0, 0, 0, 0]], dtype=bool)
+
+
+class TestRunOutcome:
+
+    def test_completed_run(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        w.finish()
+        v = Vault(tmp_path)
+        assert v.status == "completed" and v.is_complete
+        assert v.started.tzinfo is not None and v.finished >= v.started
+        assert isinstance(v.duration, float) and v.duration >= 0
+
+    def test_running_run(self, tmp_path):
+        ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        v = Vault(tmp_path)
+        assert v.status is None and not v.is_complete
+        assert v.started is not None and v.finished is None and v.duration is None
+
+    def test_older_run_with_date_only(self, tmp_path):
+        finished_vault(tmp_path)
+        g = zarr.open_group(str(tmp_path / "vault.zarr"), mode="r+")
+        g.attrs.pop("started")
+        (tmp_path / "metadata.yaml").write_text("tags: []\n")
+        v = Vault(tmp_path)
+        assert v.status is None and v.started is None and v.duration is None
+
+    def test_yaml_parsed_datetimes_and_duration_fallback(self, tmp_path):
+        ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        (tmp_path / "metadata.yaml").write_text(      # unquoted: PyYAML returns datetimes
+            "status: stopped\nstarted: 2026-12-17 10:00:00+01:00\nfinished: 2026-12-17 10:01:30+01:00\n")
+        v = Vault(tmp_path)
+        assert isinstance(v.started, datetime) and v.status == "stopped"
+        assert v.duration == 90.0
+
+    def test_mixed_offsets_give_no_duration(self, tmp_path):
+        ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        (tmp_path / "metadata.yaml").write_text(
+            "started: '2026-12-17T10:00:00'\nfinished: '2026-12-17T10:01:30+01:00'\n")
+        assert Vault(tmp_path).duration is None
+
+    def test_monitor(self, tmp_path):
+        sw = StreamingWriter(root=tmp_path, readouts={"x": ()})
+        sw.append({"x": 1.0})
+        sw.flush()
+        assert Vault(tmp_path).status is None
+        sw.close(status="stopped")
+        v = Vault(tmp_path)
+        assert v.status == "stopped" and v.scan is None
+
+    def test_snapshot_shows_status(self, tmp_path, capsys):
+        snake_vault(tmp_path, SNAKE_POINTS).finish("stopped")
+        Vault(tmp_path).snapshot()
+        out = capsys.readouterr().out
+        assert "Status: stopped after" in out and "Scan: snake" in out
+
+
+class TestScanOrder:
+
+    def test_default_and_old_vaults_are_raster(self, tmp_path):
+        finished_vault(tmp_path)
+        assert Vault(tmp_path).scan == "raster"
+        strip_manifest(tmp_path)
+        v = Vault(tmp_path)
+        assert v.scan == "raster"
+        np.testing.assert_array_equal(v.scan_order(), np.arange(N_A * N_B).reshape(N_A, N_B))
+
+    @pytest.mark.parametrize("shape", [(3, 5), (4, 2), (2, 3, 4), (3, 3, 2), (2, 2, 2, 3)])
+    def test_snake_matches_runner(self, tmp_path, shape):
+        axes = [AxisSpecs([ControlVar(f"c{i}", np.arange(float(n)))]) for i, n in enumerate(shape)]
+        schema = MeasurementSchema(control=axes, readout=[ReadoutSpecs("x", DataKind.SCALAR)], scan="snake")
+        ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
+        np.testing.assert_array_equal(Vault(tmp_path).scan_order(), runner_order(shape))
+
+    def test_snake_2d_rows(self, tmp_path):
+        snake_vault(tmp_path, [])
+        np.testing.assert_array_equal(Vault(tmp_path).scan_order(),
+                                      [[0, 1, 2, 3, 4], [9, 8, 7, 6, 5], [10, 11, 12, 13, 14]])
+
+
+class TestWrittenMaskScan:
+
+    def test_running_snake_exact_with_nan_fill(self, tmp_path):
+        """The proposal's example: zarro alone used to report 10 points here."""
+        snake_vault(tmp_path, SNAKE_POINTS, scan="raster")        # scan not even recorded
+        np.testing.assert_array_equal(Vault(tmp_path).written_mask("x"), SNAKE_MASK)
+
+    def test_running_snake_zero_fill_uses_scan(self, tmp_path, monkeypatch):
+        create = zarr.Group.create_array
+        monkeypatch.setattr(zarr.Group, "create_array",
+                            lambda self, *a, fill_value=None, **k: create(self, *a, **k))   # old 0.0 fill
+        snake_vault(tmp_path / "snake", SNAKE_POINTS, scan="snake")
+        np.testing.assert_array_equal(Vault(tmp_path / "snake").written_mask("x"), SNAKE_MASK)
+        snake_vault(tmp_path / "raster", SNAKE_POINTS, scan="raster")
+        assert Vault(tmp_path / "raster").written_mask("x").sum() == 10      # C order assumed
+
+    def test_explicit_order_rescues_genuine_nan(self, tmp_path):
+        w = snake_vault(tmp_path, [(0, 0), (0, 1)], scan="raster")
+        w.write_point((0, 0), {"x": np.nan})
+        v = Vault(tmp_path)
+        assert not v.written_mask("x")[0, 0]
+        order = np.arange(15).reshape(3, 5)
+        assert v.written_mask("x", order=order)[0, 0]
+
+    def test_complete_shortcut_only_for_zero_fill(self, tmp_path, monkeypatch):
+        snake_vault(tmp_path / "nan", [(0, 0)]).finish()
+        assert Vault(tmp_path / "nan").written_mask("x").sum() == 1         # exact, not all-True
+        create = zarr.Group.create_array
+        monkeypatch.setattr(zarr.Group, "create_array",
+                            lambda self, *a, fill_value=None, **k: create(self, *a, **k))
+        snake_vault(tmp_path / "zero", [(0, 0)]).finish()
+        assert Vault(tmp_path / "zero").written_mask("x").all()

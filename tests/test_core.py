@@ -618,14 +618,16 @@ class TestZarrWriterMetadata:
         assert "control" in content
         assert "readout" in content
 
-    def test_write_yaml_warns_on_existing_file_no_overwrite(self, tmp_path):
-        """Fixed: write_yaml() used to silently skip; now emits a UserWarning."""
+    def test_write_yaml_merges_whatever_overwrite_is(self, tmp_path):
+        """write_yaml() used to skip (with a warning) when the file existed and overwrite=False;
+        now it always merges into the file."""
         schema = make_2d_schema()
-        writer = ZarrWriter(root=tmp_path, schema=schema, overwrite=False)
-        writer.write_yaml()  # first write — creates the file
-
-        with pytest.warns(UserWarning, match="overwrite=False"):
-            writer.write_yaml()  # second write — should warn, not silently skip
+        writer = ZarrWriter(root=tmp_path, schema=schema, overwrite=False, meta={"sample": "A"})
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            writer.write_yaml({"operator": "N"})
+        meta = yaml.safe_load((tmp_path / "metadata.yaml").read_text())
+        assert meta["sample"] == "A" and meta["operator"] == "N" and "started" in meta
 
     def test_write_metadata_also_writes_yaml(self, tmp_path):
         schema = make_2d_schema()
@@ -1288,3 +1290,140 @@ class TestStreamingWriterLarge:
         assert sw.vault["img"].shape[0] == 3                          # 1200 B: flushed
         sw.append({"img": sample})
         assert sw.vault["img"].shape[0] == 3
+
+
+# ===========================================================================
+# Run metadata: start metadata, finish(), close(status=), scan
+# ===========================================================================
+
+from datetime import datetime
+
+
+def read_meta(path):
+    return (yaml.safe_load((path / "metadata.yaml").read_text()),
+            dict(zarr.open_group(str(path / "vault.zarr"), mode="r").attrs))
+
+
+class TestStartMetadata:
+
+    @pytest.mark.parametrize("initialize_arrays", [True, False])
+    def test_started_and_meta_at_init(self, tmp_path, initialize_arrays):
+        ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True,
+                   initialize_arrays=initialize_arrays, tags=["t"], meta={"sample": "S1"})
+        y, a = read_meta(tmp_path)
+        for m in (y, a):
+            assert m["sample"] == "S1" and m["tags"] == ["t"]
+            assert datetime.fromisoformat(m["started"]).tzinfo is not None
+        assert y["control"] and a["schema"]["control"]
+        assert ("zarro" in a) == initialize_arrays
+
+    def test_meta_started_wins(self, tmp_path):
+        ZarrWriter(root=tmp_path, overwrite=True, meta={"started": "2026-01-02T03:04:05+00:00"})
+        assert read_meta(tmp_path)[0]["started"] == "2026-01-02T03:04:05+00:00"
+
+    def test_reopen_keeps_started_and_tags(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True,
+                       tags=["vna"], meta={"sample": "S1"})
+        w.finish()
+        started = read_meta(tmp_path)[0]["started"]
+        ZarrWriter(root=tmp_path, overwrite=False, meta={"note": "post"}).add_array("bg", np.ones(3))
+        y, a = read_meta(tmp_path)
+        for m in (y, a):
+            assert m["started"] == started and m["tags"] == ["vna"] and m["sample"] == "S1"
+            assert m["status"] == "completed" and m["note"] == "post"
+
+    def test_overwrite_starts_afresh(self, tmp_path):
+        ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True,
+                   meta={"sample": "old"}).finish("error")
+        ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        y, a = read_meta(tmp_path)
+        for m in (y, a):
+            assert "status" not in m and "sample" not in m and "finished" not in m
+        assert "zarro" in a
+
+    def test_no_temp_files_left(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        w.write_metadata({"x": 1})
+        w.finish()
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["metadata.yaml", "vault.zarr"]
+
+
+class TestFinish:
+
+    def test_records_end_and_keeps_start(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True,
+                       meta={"sample": "S1"})
+        w.write_point((0, 0), {"lockin_X": 1.5})
+        w.finish("stopped", meta={"points_written": 1})
+        y, a = read_meta(tmp_path)
+        for m in (y, a):
+            assert m["status"] == "stopped" and m["points_written"] == 1 and m["sample"] == "S1"
+            start, end = datetime.fromisoformat(m["started"]), datetime.fromisoformat(m["finished"])
+            assert end >= start and m["duration_s"] >= 0
+        assert w.vault["lockin_X"][0, 0] == 1.5                     # arrays untouched
+
+    def test_finish_with_overwrite_false(self, tmp_path):
+        """No need to flip overwrite before the end-of-run write any more."""
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=False, initialize_arrays=True)
+        w.finish()
+        assert read_meta(tmp_path)[0]["status"] == "completed"
+
+    def test_unknown_status_raises(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, overwrite=True)
+        with pytest.raises(ValueError, match="status must be one of"):
+            w.finish("done")
+        assert "status" not in read_meta(tmp_path)[0]
+
+    def test_later_write_metadata_keeps_status(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        w.finish()
+        w.write_metadata({"extra": 1})
+        y, a = read_meta(tmp_path)
+        assert y["status"] == a["status"] == "completed" and y["extra"] == 1
+
+
+class TestStreamingWriterRunMetadata:
+
+    def test_metadata_before_close(self, tmp_path):
+        sw = StreamingWriter(root=tmp_path, readouts={"x": (), "s": (3,)}, tags=["mon"],
+                             meta={"operator": "N"})
+        sw.append({"x": 1.0, "s": np.ones(3)})
+        y, a = read_meta(tmp_path)
+        for m in (y, a):
+            assert m["operator"] == "N" and m["tags"] == ["mon"] and m["readouts"] == {"x": [], "s": [3]}
+            assert "started" in m and "status" not in m
+        assert a["zarro"]["kind"] == "monitor"
+
+    def test_close_records_end(self, tmp_path):
+        sw = StreamingWriter(root=tmp_path, readouts={"x": ()}, meta={"operator": "N"})
+        sw.append({"x": 1.0})
+        sw.close({"note": "n"}, status="interrupted")
+        y, a = read_meta(tmp_path)
+        for m in (y, a):
+            assert m["status"] == "interrupted" and m["count"] == 1 and m["note"] == "n"
+            assert m["operator"] == "N" and "started" in m and m["duration_s"] >= 0
+
+    def test_close_default_completed_and_bad_status(self, tmp_path):
+        sw = StreamingWriter(root=tmp_path, readouts={"x": ()})
+        with pytest.raises(ValueError, match="status must be one of"):
+            sw.close(status="ok")
+        sw.close()
+        assert read_meta(tmp_path)[0]["status"] == "completed"
+
+
+class TestScanSchema:
+
+    def test_default_raster_in_manifest_and_meta(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        y, a = read_meta(tmp_path)
+        assert a["zarro"]["scan"] == "raster" and y["scan"] == "raster"
+
+    def test_snake(self):
+        s = MeasurementSchema(control=[AxisSpecs([ControlVar("a", np.arange(2.0))])],
+                              readout=[ReadoutSpecs("x", DataKind.SCALAR)], scan="snake")
+        assert s.manifest["scan"] == "snake"
+
+    def test_unknown_scan_raises(self):
+        with pytest.raises(ValueError, match="scan must be one of"):
+            MeasurementSchema(control=[AxisSpecs([ControlVar("a", np.arange(2.0))])],
+                              readout=[ReadoutSpecs("x", DataKind.SCALAR)], scan="zigzag")

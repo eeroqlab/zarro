@@ -32,7 +32,7 @@ import numpy as np
 import yaml
 import zarr
 
-from . import _dims
+from . import _dims, _meta
 from ._runs import ID_NAME, find_runs, list_dirs
 
 __all__ = ["Axis", "Readout", "Vault", "VaultError", "open_vault", "upgrade_vault"]
@@ -94,11 +94,7 @@ class Readout:
 
 def load_yaml(path: Path) -> dict:
     """Return the file's mapping, or ``{}`` if it is missing or half-written."""
-    try:
-        data = yaml.safe_load(path.read_text())
-    except (OSError, yaml.YAMLError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    return _meta.read_yaml(path)
 
 
 def _infer_kind(trailing: tuple[int, ...]) -> str:
@@ -227,6 +223,8 @@ class Vault:
                 raise VaultError(f"{self.path}: {exc}") from None
         self._build_axes(manifest["axes"])
         self._build_readouts(manifest["readouts"])
+        # visiting order of the sweep grid; vaults without the key were written as raster
+        self.scan: str | None = (manifest.get("scan") or "raster") if self.kind == "sweep" else None
 
     # ── structure ─────────────────────────────────────────────────────
 
@@ -288,6 +286,56 @@ class Vault:
         n = len(self.shape)
         return [_dim_name(d, n) for d in range(n)]
 
+    # ── run outcome (read from metadata when the vault was opened) ────
+
+    @property
+    def status(self) -> str | None:
+        """How the run ended: "completed", "stopped", "error" or "interrupted"; None while it is
+        running, or when its process died before recording an end."""
+        status = self.metadata.get("status")
+        return status if isinstance(status, str) else None
+
+    @property
+    def is_complete(self) -> bool:
+        return self.status == "completed"
+
+    @property
+    def started(self):
+        """Start time as a datetime (timezone-aware when the file has a UTC offset), or None."""
+        return _meta.parse_time(self.metadata.get("started"))
+
+    @property
+    def finished(self):
+        """End time as a datetime, or None while running or for older runs."""
+        return _meta.parse_time(self.metadata.get("finished"))
+
+    @property
+    def duration(self) -> float | None:
+        """Run time in seconds: ``duration_s``, else finished − started, else None."""
+        value = self.metadata.get("duration_s")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+        return _meta.seconds_between(self.started, self.finished)
+
+    def scan_order(self) -> np.ndarray:
+        """For every grid position, the step at which it is visited (shaped like the grid).
+
+        ``"raster"``: C order. ``"snake"``: grid axis k > 0 runs backwards while the loop
+        counter of axis k−1 is odd; axis 0 always runs forwards. Monitors: sample order.
+        """
+        grid = self.shape
+        steps = np.arange(int(np.prod(grid))).reshape(grid)
+        if self.scan != "snake" or len(grid) < 2:
+            return steps
+        counters = np.indices(grid)
+        positions = tuple(
+            np.where(counters[k - 1] % 2 == 1, n - 1 - counters[k], counters[k]) if k else counters[0]
+            for k, n in enumerate(grid)
+        )
+        order = np.empty_like(steps)
+        order[positions] = steps
+        return order
+
     @property
     def time(self) -> np.ndarray:
         """Unix timestamps of a monitor run, one per sample."""
@@ -346,41 +394,46 @@ class Vault:
     def written_mask(self, name: str, order: np.ndarray | None = None) -> np.ndarray:
         """Boolean array over the sweep grid: True where the point has been written.
 
-        If you know the run finished, every point is written and you don't need
-        it. Monitor runs are always fully written.
+        Monitor runs are always fully written.
 
         - Float readouts written by this version have fill value NaN. Every write
           stores a whole readout, so a point counts as written when the first
           value of its readout is not NaN; only that value is read, one chunk per
-          point. A real ``0.0`` counts as written; a readout whose first value is
-          a real NaN looks unwritten unless a later point was written.
-        - Older vaults have fill value ``0.0``, and zarr does not store chunks
-          equal to it, so the mask is an estimate. Scalars are stored in plain
-          chunks: a point counts as written when its chunk file exists. Trace and
-          image readouts are stored in shards: a point counts as written when any
-          of its values is non-zero.
-        - Points are assumed to be written in a fixed order, and every point
-          visited before the last one found is also counted as written. A value
-          equal to the fill value inside the scanned region therefore stays
-          visible, but such values after the last one found cannot be told from
-          unwritten points.
+          point. This works for any scan order. A real ``0.0`` counts as written;
+          a readout whose first value is a real NaN counts as unwritten.
+        - Older vaults (and integer readouts) have fill value ``0.0``, and zarr
+          does not store chunks equal to it, so the mask is an estimate. For a
+          completed run (:attr:`is_complete`) every point counts as written.
+          Otherwise, scalars are stored in plain chunks: a point counts as written
+          when its chunk file exists; trace and image readouts are stored in
+          shards: a point counts as written when any of its values is non-zero.
+          Then every point visited before the last one found also counts as
+          written (in :meth:`scan_order`), so a genuine ``0.0`` inside the scanned
+          region stays visible; zeros after the last one found cannot be told
+          from unwritten points.
 
         Parameters
         ----------
         order : integer array shaped like the grid, optional
-            For every grid position, the step at which it is written. The
-            default is C order, which is right for a plain nested sweep.
+            For every grid position, the step at which it is written. Default:
+            :meth:`scan_order` (from the vault's ``scan``). Passing it also applies
+            the "visited before the last one found" rule to NaN-filled readouts.
         """
         grid = self.shape
         if self.kind == "monitor":
             return np.ones(grid, dtype=bool)
         array = self._group[name]
         fill = array.fill_value
-        if array.dtype.kind == "f" and fill is not None and np.isnan(fill):
+        nan_fill = array.dtype.kind == "f" and fill is not None and np.isnan(fill)
+        if nan_fill:
             # every write stores a whole readout, so its first value tells; reading one value
             # per point touches one chunk per point instead of the whole (possibly GB) array
             first = (Ellipsis,) + (0,) * (array.ndim - len(grid))
             mask = ~np.isnan(np.asarray(array[first]))
+            if order is None:
+                return mask   # exact: no ordering assumption, so any scan pattern is right
+        elif self.is_complete:
+            return np.ones(grid, dtype=bool)
         elif array.shards is None:
             mask = self._chunk_mask(name, array, grid)
         else:
@@ -389,7 +442,7 @@ class Vault:
             mask = (data != 0).any(axis=trailing) if trailing else data != 0
         if mask.any():
             if order is None:
-                order = np.arange(mask.size).reshape(grid)
+                order = self.scan_order()
             mask |= order <= order[mask].max()
         return mask
 
@@ -538,7 +591,7 @@ class Vault:
     def snapshot(self) -> None:
         """Print a human-readable summary of the vault."""
         shape_str = "x".join(map(str, self.shape))
-        date = self.metadata.get("date", "—")
+        date = self.metadata.get("started") or self.metadata.get("date", "—")
         tags_str = ", ".join(self.tags) if self.tags else "—"
         ndim = len(self.shape)
         if self.kind == "sweep":
@@ -548,6 +601,12 @@ class Vault:
 
         print(f"Kind:  {kind_str:<18}  Shape: {shape_str:<12}  Date: {date}")
         print(f"Tags:  {tags_str}")
+        status = self.status or "— (running, or ended without a status)"
+        if self.duration is not None:
+            status += f" after {self.duration:.1f} s"
+        if self.kind == "sweep" and self.scan != "raster":
+            status += f"  Scan: {self.scan}"
+        print(f"Status: {status}")
         print(f"Path:  {self.path}")
 
         if self.kind == "sweep":

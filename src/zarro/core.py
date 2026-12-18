@@ -1,5 +1,4 @@
 import yaml
-import warnings
 import numpy as np
 import zarr
 import json
@@ -10,7 +9,7 @@ from typing import Optional
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import _dims
+from . import _dims, _meta
 from ._runs import latest_run_id, list_dirs
 
 
@@ -254,10 +253,14 @@ class MeasurementSchema:
             data kinds (scalar, trace, image), and optional units and shapes.
         writetype: specifies the expected write pattern for the data, which can be used to optimize chunking and sharding strategies.
             For example, if writetype is POINTWISE, the writer can optimize for individual point writes.
+        scan: order in which the grid is visited, recorded for readers: "raster" (plain nested loops,
+            default) or "snake" (grid axis k > 0 runs backwards while the loop counter of axis k-1 is
+            odd; axis 0 always runs forwards). Data is always stored at its coordinate position.
     """
     control: list[AxisSpecs]
     readout: list[ReadoutSpecs]
     writetype: WriteType = WriteType.POINTWISE
+    scan: str = "raster"
     meta: dict = field(init=False)
 
     @property
@@ -279,9 +282,11 @@ class MeasurementSchema:
             for d, ax in enumerate(self.control) for c in ax.controls
         ]
         readouts = [_readout_manifest(r) for r in self.readout]
-        return {"version": 2, "kind": "sweep", "axes": axes, "readouts": readouts}
+        return {"version": 2, "kind": "sweep", "scan": self.scan, "axes": axes, "readouts": readouts}
 
     def __post_init__(self):
+        if self.scan not in _meta.SCANS:
+            raise ValueError(f"scan must be one of {_meta.SCANS}, got {self.scan!r}")
         readout_meta = {
             r.name: {
                 "kind": r.kind,
@@ -294,7 +299,8 @@ class MeasurementSchema:
 
         self.meta = {
             "control": self.axis_names,
-            "readout": readout_meta
+            "readout": readout_meta,
+            "scan": self.scan,
         }
 
 
@@ -370,9 +376,14 @@ class ZarrWriter:
         dtype (str): numpy dtype string for readout data arrays (default "float32"). Used for array creation and shard size estimation.
             Control-variable coordinate arrays are always stored as float64, so GHz-scale sweep points stay distinct.
         target_file_size_bytes (int): desired shard file size in bytes (default 1MB); used to compute shard shapes for trace/array data
-        overwrite (bool): if True, existing data will be overwritten; otherwise, it will be preserved and verified for consistency
+        overwrite (bool): if True, existing arrays are re-created and the run's metadata starts afresh;
+            otherwise existing arrays are kept and so are the run's metadata values (started, tags, ...).
+            It does not affect later metadata writes: write_metadata() and finish() always merge.
         initialize_arrays (bool): if True, Zarr arrays will be created at initialization based on the schema.
             If False, arrays can be created later using add_array(). Default is false.
+        meta (dict): metadata known when the run starts (sample, operator, ...), written to metadata.yaml and
+            the group attributes at initialization, together with "started" (timezone-aware ISO 8601,
+            unless meta gives one). See finish() for the end of the run.
 
     Example usage:
     writer = ZarrWriter(
@@ -392,9 +403,11 @@ class ZarrWriter:
     overwrite: bool = False
     initialize_arrays: bool = False  # Whether to create Zarr arrays at initialization based on the schema. If False, arrays can be created later using add_array().
     target_file_size_bytes: int = 5 * 1024 * 1024  # target ~5MB shards; adjust as needed
+    meta: Optional[dict] = None  # metadata known at start, written at initialization
 
     # Not user controlled
     _control_shape: tuple[int, ...] = field(init=False)
+    _started: Optional[str] = field(init=False, default=None)
 
     def __post_init__(self):
         self.root = Path(self.root)
@@ -410,9 +423,32 @@ class ZarrWriter:
             # Create/open arrays
             self._init_coord_arrays()
             self._init_data_arrays()
+        self._write_start_metadata()
+        if self.initialize_arrays:
             self.vault.attrs["zarro"] = serialize(self.schema.manifest)
-            # Write a small manifest (you can expand with full experiment metadata)
-            self.write_yaml()
+
+
+    def _write_start_metadata(self):
+        """metadata.yaml and group attributes at initialization: started, tags, the schema and meta.
+
+        A fresh run (overwrite=True) starts both afresh. A writer reopened on an existing run keeps
+        that run's values, "started" and "tags" included, except where meta sets them.
+        """
+        meta = dict(self.meta or {})
+        fresh = self.overwrite
+        existing = {} if fresh else {**dict(self.vault.attrs), **_meta.read_yaml(self.root / "metadata.yaml")}
+        self._started = str(meta.get("started") or existing.get("started") or _meta.now().isoformat())
+        data = serialize(meta | {"started": self._started})
+
+        yaml_defaults = {"tags": self.tags} | (self.schema.meta if self.schema is not None else {})
+        _meta.update_yaml(self.root / "metadata.yaml", data, defaults=serialize(yaml_defaults), replace=fresh)
+
+        attrs_defaults = serialize({"tags": self.tags} | ({"schema": self.schema.meta} if self.schema is not None else {}))
+        if fresh:
+            self.vault.attrs.put(attrs_defaults | data)
+        else:
+            current = dict(self.vault.attrs)
+            self.vault.attrs.update({k: v for k, v in attrs_defaults.items() if k not in current} | data)
 
 
     def _init_coord_arrays(self):
@@ -588,24 +624,19 @@ class ZarrWriter:
     def write_yaml(self, meta: dict[str, str] = None):
         """Write a simple YAML manifest with experiment metadata, including control axis names and readout names.
         This is separate from the Zarr attributes and can be used for quick inspection or compatibility with other tools.
+        The values are merged into the existing file, which is replaced atomically.
 
         Args:
             meta: additional metadata to include in the YAML file, as a dictionary of key-value pairs.
             This can be used to add custom metadata fields beyond the standard control and readout information.
         """
-        metadata_path = self.root / "metadata.yaml"
-        # FIX: was silently skipping without any indication; now emits a warning
-        if metadata_path.exists() and not self.overwrite:
-            warnings.warn(f"Metadata file already exists at {metadata_path} and overwrite=False; skipping write.")
-            return
-
         metadata = {"tags": self.tags}
         if self.schema is not None:
             metadata |= self.schema.meta
         if meta:
             metadata |= meta  # Merge additional metadata if provided
-
-        metadata_path.write_text(yaml.safe_dump(serialize(metadata), sort_keys=False))
+        # merged into the existing file (keeps started, ...), whatever overwrite is
+        _meta.update_yaml(self.root / "metadata.yaml", serialize(metadata))
 
 
     def write_metadata(self, meta: dict = None):
@@ -631,6 +662,25 @@ class ZarrWriter:
         metadata = serialize(metadata)
         self.vault.attrs.update(metadata)  # update, not put: keeps the attrs["zarro"] manifest
         self.write_yaml(meta)  # Also write a human-readable YAML manifest
+
+
+    def finish(self, status: str = "completed", meta: dict = None):
+        """Record how the run ended, in metadata.yaml and the group attributes. Never touches the arrays.
+
+        Adds status, finished (timezone-aware ISO 8601) and duration_s (from started) to *meta*,
+        then merges everything like write_metadata().
+
+        Args:
+            status: "completed", "stopped", "error" or "interrupted" (ValueError otherwise).
+            meta: further metadata to record, e.g. {"points_written": 1200}.
+        """
+        _meta.check_status(status)
+        finished = _meta.now().isoformat()
+        end = {"status": status, "finished": finished}
+        duration = _meta.seconds_between(self._started, finished)
+        if duration is not None:
+            end["duration_s"] = round(duration, 3)
+        self.write_metadata((meta or {}) | end)
 
 
     def add_array(self, name: str, value: np.ndarray | list, meta: dict[str] = None,
@@ -744,8 +794,11 @@ class StreamingWriter:
                      take this many bytes (default 256 MB), so large readouts
                      such as volumes are not held chunk_size at a time.
         dtype:       numpy dtype for all data arrays (default "float32").
-        tags:        free-form tags written to metadata on close().
+        tags:        free-form tags, written to metadata at init and on close().
         overwrite:   if True, an existing vault at root will be overwritten.
+        meta:        metadata known at start (sample, operator, ...), written to
+                     metadata.yaml and the group attributes at init together with
+                     "started", "tags" and "readouts". close() adds the end.
     """
 
     root: str | Path
@@ -755,8 +808,10 @@ class StreamingWriter:
     dtype: str = "float32"
     tags: list[str] = field(default_factory=list)
     overwrite: bool = False
+    meta: Optional[dict] = None
 
     _count: int = field(init=False, default=0)
+    _started: Optional[str] = field(init=False, default=None)
     _buf_time: list = field(init=False, default_factory=list)
     _buf_data: dict = field(init=False, default_factory=dict)
     _trailing: dict = field(init=False, default_factory=dict)
@@ -810,7 +865,15 @@ class StreamingWriter:
                     "name": name, "kind": kinds[name],
                     "shape": list(trailing), "unit": None, "trailing_dims": [],
                 })
-        self.vault.attrs["zarro"] = {"version": 2, "kind": "monitor", "axes": [], "readouts": manifest}
+
+        # start metadata, after the arrays exist (creating them fails on an existing vault
+        # without overwrite, and then nothing of that run is touched); a new monitor starts afresh
+        meta = dict(self.meta or {})
+        self._started = str(meta.get("started") or _meta.now().isoformat())
+        start = serialize({"started": self._started, "tags": self.tags,
+                           "readouts": {k: list(v) for k, v in self._trailing.items()}} | meta)
+        _meta.update_yaml(self.root / "metadata.yaml", start, replace=True)
+        self.vault.attrs.put(start | {"zarro": {"version": 2, "kind": "monitor", "axes": [], "readouts": manifest}})
 
     def append(self, data: dict, timestamp: float = None):
         """Buffer one sample. Flushes to disk automatically when chunk_size samples or
@@ -853,16 +916,19 @@ class StreamingWriter:
         self._buf_time = []
         self._buf_data = {name: [] for name in self.readouts}
 
-    def close(self, meta: dict = None):
-        """Flush remaining buffered samples and write metadata.
+    def close(self, meta: dict = None, *, status: str = "completed"):
+        """Flush remaining buffered samples and record the end of the run.
 
-        Writes Zarr group attributes (JSON) and a metadata.yaml file,
-        consistent with the convention used by ZarrWriter.
+        Merges into the Zarr group attributes (JSON) and metadata.yaml, consistent
+        with ZarrWriter.finish(): status, finished, duration_s and count are added.
 
         Args:
-            meta: additional key-value pairs to include in the metadata.
+            meta:   additional key-value pairs to include in the metadata.
+            status: "completed" (default), "stopped", "error" or "interrupted".
         """
+        _meta.check_status(status)
         self.flush()
+        finished = _meta.now().isoformat()
         metadata = {
             "date":     datetime.now().isoformat(),
             "count":    self._count,
@@ -871,6 +937,10 @@ class StreamingWriter:
         }
         if meta:
             metadata |= meta
+        metadata |= {"status": status, "finished": finished}
+        duration = _meta.seconds_between(self._started, finished)
+        if duration is not None:
+            metadata["duration_s"] = round(duration, 3)
         metadata = serialize(metadata)
         self.vault.attrs.update(metadata)
-        (self.root / "metadata.yaml").write_text(yaml.safe_dump(metadata, sort_keys=False))
+        _meta.update_yaml(self.root / "metadata.yaml", metadata)

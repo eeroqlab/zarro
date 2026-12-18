@@ -1,6 +1,41 @@
 CHANGES
 =======
 
+[2026-12-17]
+- reader: written_mask on NaN-filled readouts no longer assumes a visiting order (the
+  "visited before the last one found" rule), so it is exact for any scan: a running snake scan
+  read without orchid used to report unvisited points of the current row as measured. A
+  readout whose first value is a genuine NaN now counts as unwritten; pass order= to apply
+  the old rule.
+- core: writers record the start of a run at init, in metadata.yaml and the group attributes:
+  "started" (timezone-aware ISO 8601), tags, the schema (ZarrWriter) / readouts (StreamingWriter)
+  and the new meta= argument (ZarrWriter(meta=...), StreamingWriter(meta=...)). ZarrWriter does
+  this also with initialize_arrays=False; StreamingWriter used to write nothing until close().
+  * overwrite=True starts the metadata afresh; a ZarrWriter reopened with overwrite=False keeps
+    the run's started, tags and other values unless meta sets them
+- core: write_yaml/write_metadata merge into metadata.yaml instead of skipping (with a warning)
+  when it exists and overwrite=False; overwrite now only controls the arrays. metadata.yaml is
+  written to a temporary file and moved into place, so readers never see it half-written.
+- core: new ZarrWriter.finish(status="completed", meta=None): records status, finished and
+  duration_s, merges like write_metadata, never touches arrays. StreamingWriter.close() gains
+  status= (default "completed") and records finished/duration_s, merging instead of replacing.
+  Status values: completed, stopped, error, interrupted (ValueError otherwise).
+- core: MeasurementSchema(scan="raster" | "snake") records the visiting order in the manifest
+  ("scan" key, manifest version still 2) and in metadata.yaml; ValueError for other values.
+- reader: Vault.status, is_complete, started, finished (datetimes; timezone-aware when the file
+  has an offset), duration (duration_s, else finished - started); read when the vault is opened
+- reader: Vault.scan ("raster" for vaults without the key, None for monitors) and
+  Vault.scan_order() (snake: axis k > 0 runs backwards while the loop counter of axis k-1 is
+  odd, as orchid's runner does); written_mask uses scan_order() for 0-filled readouts, and
+  counts a completed 0-filled run as fully written
+- reader: snapshot() shows Status (and Scan: snake) and uses started for Date
+- new zarro/_meta.py: status/scan vocabulary, timestamp parsing, atomic YAML merge
+- tests: start metadata, reopen/overwrite, finish/close, status validation, atomic write,
+  run outcome properties, scan_order vs a runner-style loop (2-D to 4-D, odd middle axis),
+  the running-snake mask (NaN and 0.0 fill), complete-run shortcut
+- docs: §3.4 scan, §4.1 meta=, §6.1/§6.2 merging, new §6.6 run metadata, §8.1 status,
+  §8.6 mask and scan order, §12.4 close(status=), §14
+
 [2026-12-16]
 - core: new readout kinds DataKind.VOLUME (3-D per point, e.g. gate x gate x freq or
   component x gate x freq) and DataKind.ARRAY (4-D, e.g. I/Q x gate x gate x freq).

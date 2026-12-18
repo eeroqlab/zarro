@@ -33,6 +33,7 @@ A comprehensive guide to the `zarro` package for structured experimental data sa
    - [Tags](#63-tags)
    - [Vault manifest](#64-vault-manifest)
    - [Opening vaults without zarro](#65-opening-vaults-without-zarro-xarray-qimchi)
+   - [Run metadata: start and finish](#66-run-metadata-start-and-finish)
 7. [Adding Arrays After Initialization](#7-adding-arrays-after-initialization)
 8. [Reading Data](#8-reading-data)
    - [Quick overview with snapshot](#81-quick-overview-with-snapshot)
@@ -317,6 +318,21 @@ print(schema.meta)          # full metadata dict used in file headers
 
 The resulting **control shape** is `(20, 1601)` — one dimension per `AxisSpecs`.
 
+`scan` records the order in which the grid is visited, for readers (data is always stored at its coordinate position):
+
+| `scan` | Visiting order |
+|---|---|
+| `"raster"` (default) | plain nested loops: C order |
+| `"snake"` | grid axis k > 0 runs backwards while the loop counter of axis k−1 is odd; axis 0 always runs forwards |
+
+```python
+snake_schema = MeasurementSchema(control=[AxisSpecs([power]), AxisSpecs([freq])],
+                                 readout=[ReadoutSpecs("S21_mag", DataKind.SCALAR, unit="dBm")],
+                                 scan="snake")
+```
+
+It is stored in the vault manifest and read back as `run.scan` / `run.scan_order()` ([§8.6](#86-tracking-progress-mid-run)).
+
 ---
 
 ## 4. Writing Data with ZarrWriter
@@ -334,6 +350,7 @@ writer = ZarrWriter(
     overwrite=True,                 # overwrite existing files
     initialize_arrays=True,         # create Zarr arrays immediately
     target_file_size_bytes=5*1024*1024,  # target ~5 MB per shard
+    meta={"sample": "chip_B2", "operator": "alice"},   # known at start (optional)
 )
 ```
 
@@ -342,6 +359,8 @@ Setting `initialize_arrays=True` creates:
 - One data array per `ReadoutSpecs` (pre-allocated; unwritten points read as NaN for float dtypes, 0 for integer)
 - Dimension names and units in each array's `zarr.json`, so plain xarray can open the vault ([§6.5](#65-opening-vaults-without-zarro-xarray-qimchi))
 - A `metadata.yaml` file
+
+Whatever `initialize_arrays` is, the writer records the start of the run in `metadata.yaml` and the group attributes: `started` (timezone-aware ISO 8601), `tags`, the schema and `meta`.  With `overwrite=True` this metadata starts afresh; with `overwrite=False` a writer reopened on an existing run (for example to `add_array`) keeps that run's `started`, `tags` and other values.  See [§6.6](#66-run-metadata-start-and-finish) for the end of the run.
 
 If `initialize_arrays=False`, you can call `writer.add_array()` later to build up the vault manually.
 
@@ -600,7 +619,7 @@ writer.write_metadata(meta={
 })
 ```
 
-Call `write_metadata()` once, typically **after** the sweep completes.
+Each call merges into what is already there (attributes and `metadata.yaml`), so start metadata such as `started` is kept, whatever `overwrite` is.  To record the end of a run, use `finish()` ([§6.6](#66-run-metadata-start-and-finish)), which calls `write_metadata()`.
 
 ### 6.2 write_yaml
 
@@ -610,7 +629,7 @@ Call `write_metadata()` once, typically **after** the sweep completes.
 writer.write_yaml(meta={"status": "in_progress"})
 ```
 
-If `overwrite=False` (the default) and `metadata.yaml` already exists, a `UserWarning` is emitted and the file is not overwritten.
+The values are merged into the existing file, whatever `overwrite` is.  The file is written to a temporary file next to it and moved into place, so a reader never sees it half-written.
 
 ### 6.3 Tags
 
@@ -695,6 +714,39 @@ upgrade_vault("./data/0007")                 # ["power: dimension_names=['power'
 
 It only edits each array's `zarr.json`, adding missing `dimension_names`, `units` and `coordinates`, and writes component labels kept only in the metadata as small string arrays.  Names or attributes already present are kept, no data is rewritten, and running it again changes nothing.  Fill values are not changed, so unwritten points of an unfinished old run still read as `0.0` outside zarro.  It accepts anything `open_vault` does, including vaults without a manifest.
 
+### 6.6 Run metadata: start and finish
+
+Every writer records when and how a run went, in `metadata.yaml` and the group attributes:
+
+| Key | Written | Value |
+|---|---|---|
+| `started` | at init | ISO 8601 with UTC offset, e.g. `2026-12-17T10:00:00.123+01:00` (or `meta["started"]`) |
+| `finished` | `finish()` / `close()` | ISO 8601 with UTC offset |
+| `duration_s` | `finish()` / `close()` | seconds from `started` to `finished` |
+| `status` | `finish()` / `close()` | `completed`, `stopped`, `error` or `interrupted` |
+| `date` | `write_metadata()` / `close()` | legacy: the time that call ran |
+
+A run that is still going has no `status`, and neither has a run whose process died: nothing was left to write one.  `interrupted` is written by the caller, for example from a Ctrl-C handler.
+
+```python
+power = ControlVar("power", np.linspace(-30, 0, 20), unit="dBm")
+power_schema = MeasurementSchema(control=[AxisSpecs([power])],
+                                 readout=[ReadoutSpecs("S21_mag", DataKind.SCALAR, unit="dBm")])
+writer = ZarrWriter(root="./data/run_042", schema=power_schema, initialize_arrays=True,
+                    meta={"sample": "chip_B2", "operator": "alice"})
+try:
+    for i in range(power.length):
+        writer.write_point((i,), {"S21_mag": vna.get_point()[0]})
+    writer.finish("completed", meta={"points_written": power.length})
+except KeyboardInterrupt:
+    writer.finish("interrupted")
+    raise
+```
+
+`finish(status="completed", meta=None)` adds `status`, `finished` and `duration_s` to `meta` and merges everything like `write_metadata()`.  It never touches the arrays, and it works with `overwrite=False`.  An unknown status raises `ValueError`.  For `StreamingWriter`, `close(meta=None, *, status="completed")` does the same ([§12.4](#124-flushing-and-closing)).
+
+Reading: `run.status`, `run.is_complete`, `run.started`, `run.finished`, `run.duration` ([§8.1](#81-quick-overview-with-snapshot)).
+
 ---
 
 ## 7. Adding Arrays After Initialization
@@ -765,8 +817,9 @@ run.snapshot()
 Example output for a 2D sweep:
 
 ```
-Kind:  2D step sweep       Shape: 20x1601       Date: 2026-11-12T14:03:21
+Kind:  2D step sweep       Shape: 20x1601       Date: 2026-11-12T14:03:21.512+01:00
 Tags:  vna, 2K
+Status: completed after 742.3 s
 Path:  ./data/run_001
 
 Control axes
@@ -785,6 +838,18 @@ S21      trace   (1601,)  V     time (s)
 The `dims` column lists each readout's trailing dims in axis order: the dim's `unit` in parentheses, and string labels in brackets with their `data_units`, e.g. `component[mag (dB), phase (deg)], freq (Hz)`.  Readouts without trailing dims show `—`.
 
 Dimension roles — `sweep` (innermost / fastest), `step`, `frame`, then `dim0`, `dim1`, … for the slowest dims of 4-D and larger sweeps — appear in the header (the outermost role, e.g. `2D step sweep`) and in the axis table's role column.  A 3D sweep reads `3D frame sweep`, a 4D sweep `4D sweep`.
+
+`Date` is the run's `started` (older runs: `date`).  `Status` shows how the run ended and its duration, `— (running, or ended without a status)` otherwise, and `Scan: snake` for snake scans.  The same information is available as attributes:
+
+```python
+run.status        # "completed", "stopped", "error", "interrupted", or None
+run.is_complete   # True when status == "completed"
+run.started       # datetime (timezone-aware) or None
+run.finished      # datetime or None while running
+run.duration      # seconds, or None
+```
+
+These are read when the vault is opened; open it again to follow a running run.
 
 For a **monitor** run the control-axes block is replaced by `Time axis: N samples`.
 
@@ -963,7 +1028,9 @@ It works on running sweeps without blocking the writer.
 mask = run.written_mask("S21_mag")       # shape == run.shape
 print(f"{mask.sum()} / {mask.size} points done")
 
-# Custom visiting order (e.g. snake sweep: row 0 L→R, row 1 R→L, ...)
+# Visiting order: from the schema's scan ("raster" or "snake"), or pass your own
+run.scan                  # "snake"
+run.scan_order()          # step at which each grid position is visited
 mask = run.written_mask("S21_mag", order=my_order_array)
 ```
 
@@ -972,18 +1039,20 @@ mask = run.written_mask("S21_mag", order=my_order_array)
 - Float readouts written by this version have fill value NaN.  Every write
   stores a whole readout, so a point is written when the first value of its
   readout is not NaN.  Only that value is read, one chunk per point, so the
-  mask stays cheap for 64 MB volumes.  A genuine 0.0 counts as written; a
-  readout whose first value is a genuine NaN looks unwritten unless a later
-  point was written.
+  mask stays cheap for 64 MB volumes.  No visiting order is assumed, so it is
+  right for any scan (snake, random, skipped points).  A genuine 0.0 counts as
+  written; a readout whose first value is a genuine NaN counts as unwritten.
 - Older vaults (and integer readouts) have fill value 0.0, and zarr does not
-  store chunks equal to it, so the mask is an estimate:
+  store chunks equal to it, so the mask is an estimate.  A completed run
+  (`run.is_complete`) counts as fully written.  Otherwise:
   - **Scalar** readouts are stored in plain chunks: a point is written when its
     chunk file exists on disk.
   - **Trace/image** readouts are stored in shards: a point is written when any
     of its values is non-zero.
-- In all cases, every position visited *before* the last confirmed written
-  position is also counted as written (order-prefix rule), so a value equal to
-  the fill value inside the scanned region remains visible.
+  - Every position visited *before* the last one found is also counted as
+    written, in `run.scan_order()`, so a genuine 0.0 inside the scanned region
+    stays visible.
+- Passing `order=` applies that last rule to NaN-filled readouts too.
 
 ### 8.7 Monitor runs (StreamingWriter)
 
@@ -1247,7 +1316,9 @@ writer.close(meta={
 })
 ```
 
-`close()` writes both Zarr group attributes and `metadata.yaml`, consistent with `ZarrWriter.write_metadata()`. Always call it at the end of acquisition.
+`close()` merges into the Zarr group attributes and `metadata.yaml` and records the end of the run: `status` (default `"completed"`; `"stopped"`, `"error"` or `"interrupted"` with `close(status=...)`), `finished`, `duration_s` and `count` ([§6.6](#66-run-metadata-start-and-finish)).  Always call it at the end of acquisition.
+
+The start of the run is recorded at init, before any sample: `started`, `tags`, `readouts` and the writer's `meta=`, so a running monitor already has its sample, operator and start time.
 
 > **Data loss on crash:** samples buffered since the last `flush()` are lost if the process terminates unexpectedly. Set `chunk_size=1` for maximum durability (one disk write per sample, slower), or call `flush()` explicitly at checkpoints.
 
@@ -1495,6 +1566,7 @@ MeasurementSchema(
     control: list[AxisSpecs],
     readout: list[ReadoutSpecs],
     writetype: WriteType = WriteType.POINTWISE,
+    scan: str = "raster",       # or "snake"; recorded for readers (§3.4)
 )
 # Property: .axis_names    → dict[str, dict[str, dict]]  e.g. {'axis0': {'power': {'unit': 'dBm'}}}
 # Property: .readout_names → list[str]
@@ -1512,6 +1584,7 @@ ZarrWriter(
     overwrite: bool = False,
     initialize_arrays: bool = False,
     target_file_size_bytes: int = 5*1024*1024,
+    meta: dict = None,          # written with "started" at init (§6.6)
 )
 
 # Write methods
@@ -1520,9 +1593,10 @@ writer.write_trace(index: tuple, data: dict)
 writer.write_image(index: tuple, data: dict)
 writer.write_all(data: dict)
 
-# Metadata
+# Metadata (all merge into what is there)
 writer.write_metadata(meta: dict = None)
 writer.write_yaml(meta: dict = None)
+writer.finish(status: str = "completed", meta: dict = None)   # status, finished, duration_s
 
 # Array management
 writer.add_array(name: str, value: np.ndarray, meta: dict = None, dims: list[str] = None)
@@ -1568,11 +1642,12 @@ StreamingWriter(
     dtype: str = "float32",     # readout data arrays; "_time" is always float64
     tags: list[str] = [],
     overwrite: bool = False,
+    meta: dict = None,          # written with "started", "tags", "readouts" at init
 )
 
 writer.append(data: dict, timestamp: float = None)
 writer.flush()
-writer.close(meta: dict = None)
+writer.close(meta: dict = None, *, status: str = "completed")
 ```
 
 Arrays in vault:
@@ -1629,6 +1704,13 @@ Open a run directory for reading.
 | `readouts` | `dict[str, Readout]` | One entry per data array |
 | `time` | `np.ndarray` | Unix timestamps (monitors only) |
 | `dim_names` | `list[str]` | Dimension role names for all grid dims, e.g. `["step", "sweep"]` |
+| `scan` | `str` or `None` | `"raster"` or `"snake"` (sweeps; `"raster"` for vaults without the key), `None` for monitors |
+| `status` | `str` or `None` | `completed`, `stopped`, `error`, `interrupted`; `None` while running or if the process died |
+| `is_complete` | `bool` | `status == "completed"` |
+| `started`, `finished` | `datetime` or `None` | timezone-aware when the file has a UTC offset |
+| `duration` | `float` or `None` | `duration_s`, else `finished − started` |
+
+The run-outcome attributes are read from the metadata when the vault is opened; open it again to see a later state.
 
 Methods:
 
@@ -1636,6 +1718,7 @@ Methods:
 vault.read(name, selection=Ellipsis, *, component=None) → np.ndarray  # fill value (NaN) at unwritten
 vault.values(name, *, component=None) → np.ndarray                    # NaN at unwritten
 vault.written_mask(name, order=None) → np.ndarray                     # bool grid
+vault.scan_order() → np.ndarray                                         # visiting step per grid position
 vault.snapshot()                                                        # print summary
 vault.to_xarray(
     name,
