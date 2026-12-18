@@ -14,6 +14,7 @@ import pytest
 import yaml
 import zarr
 
+import zarro.core as zcore
 from zarro.core import (
     AxisSpecs,
     ControlVar,
@@ -23,8 +24,10 @@ from zarro.core import (
     ExperimentID,
     ReadoutSpecs,
     StreamingWriter,
+    TrailingDim,
     WriteType,
     ZarrWriter,
+    _split_readout,
     compute_sharding,
     encode_value,
     serialize,
@@ -615,14 +618,16 @@ class TestZarrWriterMetadata:
         assert "control" in content
         assert "readout" in content
 
-    def test_write_yaml_warns_on_existing_file_no_overwrite(self, tmp_path):
-        """Fixed: write_yaml() used to silently skip; now emits a UserWarning."""
+    def test_write_yaml_merges_whatever_overwrite_is(self, tmp_path):
+        """write_yaml() used to skip (with a warning) when the file existed and overwrite=False;
+        now it always merges into the file."""
         schema = make_2d_schema()
-        writer = ZarrWriter(root=tmp_path, schema=schema, overwrite=False)
-        writer.write_yaml()  # first write — creates the file
-
-        with pytest.warns(UserWarning, match="overwrite=False"):
-            writer.write_yaml()  # second write — should warn, not silently skip
+        writer = ZarrWriter(root=tmp_path, schema=schema, overwrite=False, meta={"sample": "A"})
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            writer.write_yaml({"operator": "N"})
+        meta = yaml.safe_load((tmp_path / "metadata.yaml").read_text())
+        assert meta["sample"] == "A" and meta["operator"] == "N" and "started" in meta
 
     def test_write_metadata_also_writes_yaml(self, tmp_path):
         schema = make_2d_schema()
@@ -715,76 +720,127 @@ class TestReadoutSpecsValidation:
     def test_shape_list_is_tuple(self):
         assert ReadoutSpecs("x", DataKind.TRACE, shape=[3]).shape == (3,)
 
-    def test_contains_list_promoted_to_component_dim(self):
-        r = ReadoutSpecs("x", DataKind.TRACE, shape=(2,), contains=["X", "Y"])
-        assert r.trailing_dims == [{"name": "component", "values": ["X", "Y"]}]
+    def test_contains_argument_removed(self):
+        with pytest.raises(TypeError, match="contains"):
+            ReadoutSpecs("x", DataKind.TRACE, shape=(2,), contains=["X", "Y"])
 
-    def test_contains_list_on_scalar_is_not_promoted(self):
-        r = ReadoutSpecs("x", DataKind.SCALAR, contains=["a", "b"])
-        assert r.trailing_dims is None
+    def test_dict_trailing_dims_rejected(self):
+        with pytest.raises(TypeError, match="TrailingDim"):
+            ReadoutSpecs("x", DataKind.TRACE, shape=(2,), trailing_dims=[{"name": "c", "values": ["a", "b"]}])
 
-    def test_contains_string_not_promoted(self):
-        assert ReadoutSpecs("x", DataKind.TRACE, shape=(2,), contains="desc").trailing_dims is None
+    def test_trailing_dims_stored_as_list(self):
+        td = (TrailingDim("component", values=["X", "Y"]),)
+        r = ReadoutSpecs("x", DataKind.TRACE, shape=(2,), trailing_dims=td)
+        assert isinstance(r.trailing_dims, list) and r.trailing_dims[0] is td[0]
 
-    def test_explicit_trailing_dims_beat_contains(self):
-        r = ReadoutSpecs("x", DataKind.TRACE, shape=(2,), contains=["X", "Y"],
-                         trailing_dims=[{"name": "ch", "values": ["a", "b"]}])
-        assert r.trailing_dims[0]["name"] == "ch"
-
-    def test_contains_length_must_match_shape(self):
+    def test_label_count_must_match_shape(self):
         with pytest.raises(ValueError, match="expected \\(2,\\)"):
-            ReadoutSpecs("x", DataKind.TRACE, shape=(2,), contains=["X", "Y", "Z"])
+            ReadoutSpecs("x", DataKind.TRACE, shape=(2,),
+                         trailing_dims=[TrailingDim("component", values=["X", "Y", "Z"])])
 
     def test_too_many_trailing_dims_raises(self):
         with pytest.raises(ValueError, match="trailing_dims"):
             ReadoutSpecs("x", DataKind.TRACE, shape=(3,),
-                         trailing_dims=[{"name": "a"}, {"name": "b"}])
+                         trailing_dims=[TrailingDim("a"), TrailingDim("b")])
 
     def test_partial_trailing_dims_allowed(self):
-        r = ReadoutSpecs("x", DataKind.IMAGE, shape=(3, 4), trailing_dims=[{"name": "component"}])
+        r = ReadoutSpecs("x", DataKind.IMAGE, shape=(3, 4), trailing_dims=[TrailingDim("component")])
         assert len(r.trailing_dims) == 1
 
     def test_numeric_values_length_must_match(self):
         with pytest.raises(ValueError, match="expected \\(5,\\)"):
             ReadoutSpecs("x", DataKind.TRACE, shape=(5,),
-                         trailing_dims=[{"name": "freq", "values": np.arange(4.0)}])
+                         trailing_dims=[TrailingDim("freq", values=np.arange(4.0))])
 
-    def test_units_length_must_match(self):
-        with pytest.raises(ValueError, match="needs 2 units"):
+    def test_data_units_length_must_match(self):
+        with pytest.raises(ValueError, match="needs 2 data_units"):
             ReadoutSpecs("x", DataKind.TRACE, shape=(2,),
-                         trailing_dims=[{"name": "component", "values": ["a", "b"], "units": ["V"]}])
+                         trailing_dims=[TrailingDim("component", values=["a", "b"], data_units=["V"])])
 
     def test_duplicate_names_raise(self):
         with pytest.raises(ValueError, match="duplicate"):
             ReadoutSpecs("x", DataKind.IMAGE, shape=(2, 2),
-                         trailing_dims=[{"name": "a"}, {"name": "a"}])
-
-    def test_entry_without_name_raises(self):
-        with pytest.raises(ValueError, match="'name'"):
-            ReadoutSpecs("x", DataKind.TRACE, shape=(2,), trailing_dims=[{"values": ["a", "b"]}])
-
-    def test_string_ndarray_values_become_list(self):
-        r = ReadoutSpecs("x", DataKind.TRACE, shape=(2,),
-                         trailing_dims=[{"name": "c", "values": np.array(["a", "b"])}])
-        assert r.trailing_dims[0]["values"] == ["a", "b"]
-
-    def test_callers_dicts_not_mutated(self):
-        td = [{"name": "c", "values": np.array(["a", "b"]), "units": ("V", "A")}]
-        ReadoutSpecs("x", DataKind.TRACE, shape=(2,), trailing_dims=td)
-        assert isinstance(td[0]["values"], np.ndarray) and td[0]["units"] == ("V", "A")
+                         trailing_dims=[TrailingDim("a"), TrailingDim("a")])
 
     def test_schema_manifest_strips_numeric_values_keeps_labels_and_units(self):
         ctl = AxisSpecs([ControlVar("a", np.arange(2.0))])
         r = ReadoutSpecs("r", DataKind.IMAGE, shape=(2, 3), unit="V", trailing_dims=[
-            {"name": "component", "values": ["m", "p"], "units": ["dB", "deg"]},
-            {"name": "freq", "unit": "Hz", "values": np.arange(3.0)},
+            TrailingDim("component", values=["m", "p"], data_units=["dB", "deg"]),
+            TrailingDim("freq", unit="Hz", values=np.arange(3.0)),
         ])
-        m = MeasurementSchema(control=[ctl], readout=[r]).manifest["readouts"][0]
-        assert m["kind"] == "image" and m["shape"] == [2, 3] and m["unit"] == "V"
-        assert m["trailing_dims"] == [
-            {"name": "component", "values": ["m", "p"], "units": ["dB", "deg"]},
+        schema = MeasurementSchema(control=[ctl], readout=[r])
+        m = schema.manifest["readouts"][0]
+        assert m == {"name": "r", "kind": "image", "shape": [2, 3], "unit": "V", "trailing_dims": [
+            {"name": "component", "data_units": ["dB", "deg"], "values": ["m", "p"]},
             {"name": "freq", "unit": "Hz"},
-        ]
+        ]}
+        assert schema.meta["readout"]["r"]["trailing_dims"] == m["trailing_dims"]
+
+    def test_schema_meta_has_no_numeric_arrays_and_no_contains(self, tmp_path):
+        r = ReadoutSpecs("r", DataKind.TRACE, shape=(3,),
+                         trailing_dims=[TrailingDim("freq", unit="Hz", values=np.arange(3.0))])
+        schema = MeasurementSchema(control=[AxisSpecs([ControlVar("a", np.arange(2.0))])], readout=[r])
+        assert schema.meta["readout"]["r"] == {
+            "kind": DataKind.TRACE, "unit": None, "shape": (3,),
+            "trailing_dims": [{"name": "freq", "unit": "Hz"}],
+        }
+        ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
+        meta = yaml.safe_load((tmp_path / "metadata.yaml").read_text())
+        assert meta["readout"]["r"] == {"kind": "trace", "unit": None, "shape": [3],
+                                        "trailing_dims": [{"name": "freq", "unit": "Hz"}]}
+
+
+# ===========================================================================
+# TrailingDim
+# ===========================================================================
+
+class TestTrailingDim:
+
+    def test_minimal(self):
+        td = TrailingDim("freq")
+        assert (td.name, td.unit, td.data_units, td.values, td.size) == ("freq", None, None, None, None)
+
+    def test_unknown_keyword_is_an_error(self):
+        with pytest.raises(TypeError):
+            TrailingDim("freq", value=np.arange(3.0))      # typo of "values"
+
+    @pytest.mark.parametrize("name", ["", None, 3])
+    def test_name_must_be_non_empty_string(self, name):
+        with pytest.raises(ValueError, match="non-empty string"):
+            TrailingDim(name)
+
+    def test_unit_and_data_units_are_exclusive(self):
+        with pytest.raises(ValueError, match="not both"):
+            TrailingDim("component", unit="V", data_units=["V", "V"], values=["X", "Y"])
+
+    def test_values_must_be_1d(self):
+        with pytest.raises(ValueError, match="1-D"):
+            TrailingDim("freq", values=np.zeros((2, 2)))
+
+    def test_data_units_must_be_a_list(self):
+        with pytest.raises(ValueError, match="list"):
+            TrailingDim("component", data_units="dB", values=["mag"])
+
+    def test_string_ndarray_values_become_list(self):
+        assert TrailingDim("c", values=np.array(["a", "b"])).values == ["a", "b"]
+
+    def test_data_units_tuple_becomes_list(self):
+        assert TrailingDim("c", values=["a", "b"], data_units=("V", "A")).data_units == ["V", "A"]
+
+    def test_numeric_values_kept_and_exposed(self):
+        f = np.linspace(4e9, 8e9, 5)
+        td = TrailingDim("freq", unit="Hz", values=f)
+        assert td.size == 5 and td.values is f
+        np.testing.assert_array_equal(td.numeric_values, f)
+
+    def test_string_values_have_no_numeric_values(self):
+        assert TrailingDim("c", values=["a", "b"]).numeric_values is None
+
+    def test_to_meta(self):
+        assert TrailingDim("freq", unit="Hz", values=np.arange(3.0)).to_meta() == {"name": "freq", "unit": "Hz"}
+        assert TrailingDim("c", values=["X", "Y"], data_units=["V", "V"]).to_meta() == {
+            "name": "c", "data_units": ["V", "V"], "values": ["X", "Y"]}
+        assert TrailingDim("sample").to_meta() == {"name": "sample"}
 
 
 # ===========================================================================
@@ -803,12 +859,12 @@ class TestStreamingWriterSpecs:
         StreamingWriter(root=tmp_path, readouts={"x": (), "sig": (4,)})
         m = {r["name"]: r for r in self._attrs(tmp_path)["zarro"]["readouts"]}
         assert m["x"] == {"name": "x", "kind": "scalar", "shape": [], "unit": None,
-                          "contains": None, "trailing_dims": []}
+                          "trailing_dims": []}
         assert m["sig"]["kind"] == "trace" and m["sig"]["shape"] == [4]
 
     def test_spec_fields_in_manifest_at_init(self, tmp_path):
         spec = ReadoutSpecs("S21", DataKind.TRACE, shape=(5,), unit="dBm",
-                            trailing_dims=[{"name": "freq", "unit": "Hz", "values": FREQ}])
+                            trailing_dims=[TrailingDim("freq", unit="Hz", values=FREQ)])
         StreamingWriter(root=tmp_path, readouts={"S21": spec})   # not closed
         m = self._attrs(tmp_path)["zarro"]["readouts"][0]
         assert (m["kind"], m["shape"], m["unit"]) == ("trace", [5], "dBm")
@@ -816,7 +872,7 @@ class TestStreamingWriterSpecs:
 
     def test_numeric_trailing_array_written_and_data_array_shape(self, tmp_path):
         spec = ReadoutSpecs("S21", DataKind.TRACE, shape=(5,),
-                            trailing_dims=[{"name": "freq", "values": FREQ}])
+                            trailing_dims=[TrailingDim("freq", values=FREQ)])
         sw = StreamingWriter(root=tmp_path, readouts={"S21": spec})
         g = zarr.open_group(str(tmp_path / "vault.zarr"), mode="r")
         np.testing.assert_array_equal(g["S21.freq"][:], FREQ)
@@ -844,9 +900,15 @@ class TestStreamingWriterSpecs:
         m = {r["name"]: r for r in self._attrs(tmp_path)["zarro"]["readouts"]}
         assert m["v"]["unit"] == "V" and m["raw"]["unit"] is None and m["raw"]["kind"] == "trace"
 
-    def test_tuple_path_still_accepts_3d_shape(self, tmp_path):
-        StreamingWriter(root=tmp_path, readouts={"vol": (2, 2, 2)})
-        assert self._attrs(tmp_path)["zarro"]["readouts"][0]["kind"] == "image"
+    def test_tuple_kinds_inferred_up_to_4d(self, tmp_path):
+        StreamingWriter(root=tmp_path, readouts={"vol": (2, 2, 2), "arr": (2, 2, 2, 2)})
+        kinds = [r["kind"] for r in self._attrs(tmp_path)["zarro"]["readouts"]]
+        assert kinds == ["volume", "array"]
+
+    def test_tuple_5d_raises(self, tmp_path):
+        with pytest.raises(ValueError, match="at most 4 dims"):
+            StreamingWriter(root=tmp_path, readouts={"x": (2, 2, 2, 2, 2)})
+        assert not (tmp_path / "vault.zarr").exists()
 
 
 # ===========================================================================
@@ -926,7 +988,7 @@ class TestCoordinateDtype:
 
     def test_trailing_dims_keep_their_own_dtype(self, tmp_path):
         spec = ReadoutSpecs("S", DataKind.TRACE, shape=(3,), trailing_dims=[
-            {"name": "freq", "values": GHZ}])
+            TrailingDim("freq", values=GHZ)])
         _ghz_writer(tmp_path, [AxisSpecs([ControlVar("a", np.arange(2.0))])], readout=[spec])
         z = _group(tmp_path)
         assert z["S.freq"].dtype == np.float64
@@ -1102,3 +1164,266 @@ class TestExperimentID:
         for expected in (1, 2, 3):
             assert eid.next_id() == expected
             ZarrWriter(root=eid.next_dir(), schema=schema, initialize_arrays=True)
+
+
+# ===========================================================================
+# VOLUME (3-D) and ARRAY (4-D) readouts, and the large-readout layout
+# ===========================================================================
+
+
+def make_grid_schema(readout, writetype="pointwise", grid=(3, 4)):
+    axes = [AxisSpecs([ControlVar(f"c{i}", np.arange(float(n)))]) for i, n in enumerate(grid)]
+    return MeasurementSchema(control=axes, readout=[readout], writetype=writetype)
+
+
+class TestReadoutKinds:
+
+    def test_volume_needs_3d(self):
+        ReadoutSpecs("v", DataKind.VOLUME, shape=(2, 3, 4))
+        with pytest.raises(ValueError, match="needs a 3-D shape"):
+            ReadoutSpecs("v", DataKind.VOLUME, shape=(2, 3))
+
+    def test_array_needs_exactly_4d(self):
+        ReadoutSpecs("a", "array", shape=(2, 3, 4, 5))
+        with pytest.raises(ValueError, match="needs a 4-D shape"):
+            ReadoutSpecs("a", DataKind.ARRAY, shape=(2, 3, 4))
+        with pytest.raises(ValueError, match="needs a 4-D shape"):
+            ReadoutSpecs("a", DataKind.ARRAY, shape=(2, 2, 2, 2, 2))
+
+    def test_trailing_dims_up_to_4(self):
+        dims = [TrailingDim(n) for n in ("component", "g1", "g2", "freq")]
+        r = ReadoutSpecs("a", DataKind.ARRAY, shape=(2, 3, 4, 5), trailing_dims=dims)
+        assert [td.name for td in r.trailing_dims] == ["component", "g1", "g2", "freq"]
+
+
+class TestSplitReadout:
+
+    @pytest.mark.parametrize("trailing, expected", [
+        ((), None),
+        ((1601,), None),
+        ((100, 100, 1601), (1, 100, 1601)),             # gate x gate x freq: one gate1 row
+        ((2, 100, 1601), (1, 100, 1601)),               # I/Q x gate x freq: one component
+        ((2, 100, 100, 1601), (1, 1, 100, 1601)),
+        ((300_000,), (300_000,)),                       # a long trace is never split
+        ((4096, 4096), (1, 4096)),                      # large camera frame: row chunks
+    ])
+    def test_default_limit(self, trailing, expected):
+        assert _split_readout(trailing, 4) == expected
+
+
+class TestLargeReadoutLayout:
+
+    @pytest.fixture(autouse=True)
+    def small_limit(self, monkeypatch):
+        monkeypatch.setattr(zcore, "MAX_CHUNK_BYTES", 1000)
+
+    @pytest.mark.parametrize("writetype", ["pointwise", "tracewise", "imagewise", "all"])
+    def test_volume_one_shard_per_point(self, tmp_path, writetype):
+        spec = ReadoutSpecs("S", DataKind.VOLUME, shape=(5, 6, 50))   # 6000 B per point
+        w = ZarrWriter(root=tmp_path, schema=make_grid_schema(spec, writetype),
+                       overwrite=True, initialize_arrays=True)
+        a = w.vault["S"]
+        assert a.shards == (1, 1, 5, 6, 50)
+        assert a.chunks == (1, 1, 1, 1, 50)                          # (1, 6, 50) = 1200 B > 1000
+
+    def test_large_image_and_trace_get_the_rule_too(self, tmp_path):
+        schema = MeasurementSchema(
+            control=[AxisSpecs([ControlVar("c", np.arange(3.0))])],
+            readout=[ReadoutSpecs("img", DataKind.IMAGE, shape=(40, 50)),
+                     ReadoutSpecs("tr", DataKind.TRACE, shape=(500,)),
+                     ReadoutSpecs("small", DataKind.TRACE, shape=(10,))],
+            writetype=WriteType.TRACEWISE)
+        w = ZarrWriter(root=tmp_path, schema=schema, overwrite=True, initialize_arrays=True)
+        assert (w.vault["img"].shards, w.vault["img"].chunks) == ((1, 40, 50), (1, 1, 50))
+        assert (w.vault["tr"].shards, w.vault["tr"].chunks) == ((1, 500), (1, 500))
+        assert w.vault["small"].chunks == (3, 10)                     # unchanged rule
+
+    @pytest.mark.parametrize("writetype", ["pointwise", "tracewise", "all"])
+    def test_round_trip(self, tmp_path, writetype):
+        spec = ReadoutSpecs("S", DataKind.VOLUME, shape=(5, 6, 50))
+        w = ZarrWriter(root=tmp_path, schema=make_grid_schema(spec, writetype),
+                       overwrite=True, initialize_arrays=True)
+        data = np.random.default_rng(0).random((3, 4, 5, 6, 50)).astype(np.float32)
+        if writetype == "pointwise":
+            for i in range(3):
+                for j in range(4):
+                    w.write_point((i, j), {"S": data[i, j]})
+        elif writetype == "tracewise":
+            for i in range(3):
+                w.write_trace((i,), {"S": data[i]})
+        else:
+            w.write_all({"S": data})
+        np.testing.assert_array_equal(w.vault["S"][...], data)
+
+    def test_array_4d_round_trip(self, tmp_path):
+        spec = ReadoutSpecs("A", DataKind.ARRAY, shape=(2, 3, 4, 50))
+        w = ZarrWriter(root=tmp_path, schema=make_grid_schema(spec, grid=(2,)),
+                       overwrite=True, initialize_arrays=True)
+        data = np.random.default_rng(1).random((2, 2, 3, 4, 50)).astype(np.float32)
+        w.write_all({"A": data})
+        assert w.vault["A"].chunks == (1, 1, 1, 4, 50)                # (1, 1, 4, 50) = 800 B
+        np.testing.assert_array_equal(w.vault["A"][...], data)
+
+
+class TestStreamingWriterLarge:
+
+    def test_large_readout_chunked_per_sample(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(zcore, "MAX_CHUNK_BYTES", 1000)
+        sw = StreamingWriter(root=tmp_path, readouts={
+            "V": ReadoutSpecs("V", DataKind.VOLUME, shape=(5, 6, 50)), "x": ()}, chunk_size=8)
+        assert sw.vault["V"].chunks == (1, 1, 1, 50)
+        assert sw.vault["x"].chunks == (8,)
+        vols = np.random.default_rng(2).random((3, 5, 6, 50)).astype(np.float32)
+        for v in vols:
+            sw.append({"V": v, "x": 1.0})
+        sw.close()
+        np.testing.assert_array_equal(sw.vault["V"][...], vols)
+
+    def test_flushes_by_buffered_bytes(self, tmp_path):
+        sample = np.ones((10, 10), dtype=np.float32)                  # 400 B
+        sw = StreamingWriter(root=tmp_path, readouts={"img": (10, 10)}, chunk_size=100,
+                             max_buffer_bytes=1200)
+        for _ in range(2):
+            sw.append({"img": sample})
+        assert sw.vault["img"].shape[0] == 0                          # 800 B buffered
+        sw.append({"img": sample})
+        assert sw.vault["img"].shape[0] == 3                          # 1200 B: flushed
+        sw.append({"img": sample})
+        assert sw.vault["img"].shape[0] == 3
+
+
+# ===========================================================================
+# Run metadata: start metadata, finish(), close(status=), scan
+# ===========================================================================
+
+from datetime import datetime
+
+
+def read_meta(path):
+    return (yaml.safe_load((path / "metadata.yaml").read_text()),
+            dict(zarr.open_group(str(path / "vault.zarr"), mode="r").attrs))
+
+
+class TestStartMetadata:
+
+    @pytest.mark.parametrize("initialize_arrays", [True, False])
+    def test_started_and_meta_at_init(self, tmp_path, initialize_arrays):
+        ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True,
+                   initialize_arrays=initialize_arrays, tags=["t"], meta={"sample": "S1"})
+        y, a = read_meta(tmp_path)
+        for m in (y, a):
+            assert m["sample"] == "S1" and m["tags"] == ["t"]
+            assert datetime.fromisoformat(m["started"]).tzinfo is not None
+        assert y["control"] and a["schema"]["control"]
+        assert ("zarro" in a) == initialize_arrays
+
+    def test_meta_started_wins(self, tmp_path):
+        ZarrWriter(root=tmp_path, overwrite=True, meta={"started": "2026-01-02T03:04:05+00:00"})
+        assert read_meta(tmp_path)[0]["started"] == "2026-01-02T03:04:05+00:00"
+
+    def test_reopen_keeps_started_and_tags(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True,
+                       tags=["vna"], meta={"sample": "S1"})
+        w.finish()
+        started = read_meta(tmp_path)[0]["started"]
+        ZarrWriter(root=tmp_path, overwrite=False, meta={"note": "post"}).add_array("bg", np.ones(3))
+        y, a = read_meta(tmp_path)
+        for m in (y, a):
+            assert m["started"] == started and m["tags"] == ["vna"] and m["sample"] == "S1"
+            assert m["status"] == "completed" and m["note"] == "post"
+
+    def test_overwrite_starts_afresh(self, tmp_path):
+        ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True,
+                   meta={"sample": "old"}).finish("error")
+        ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        y, a = read_meta(tmp_path)
+        for m in (y, a):
+            assert "status" not in m and "sample" not in m and "finished" not in m
+        assert "zarro" in a
+
+    def test_no_temp_files_left(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        w.write_metadata({"x": 1})
+        w.finish()
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["metadata.yaml", "vault.zarr"]
+
+
+class TestFinish:
+
+    def test_records_end_and_keeps_start(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True,
+                       meta={"sample": "S1"})
+        w.write_point((0, 0), {"lockin_X": 1.5})
+        w.finish("stopped", meta={"points_written": 1})
+        y, a = read_meta(tmp_path)
+        for m in (y, a):
+            assert m["status"] == "stopped" and m["points_written"] == 1 and m["sample"] == "S1"
+            start, end = datetime.fromisoformat(m["started"]), datetime.fromisoformat(m["finished"])
+            assert end >= start and m["duration_s"] >= 0
+        assert w.vault["lockin_X"][0, 0] == 1.5                     # arrays untouched
+
+    def test_finish_with_overwrite_false(self, tmp_path):
+        """No need to flip overwrite before the end-of-run write any more."""
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=False, initialize_arrays=True)
+        w.finish()
+        assert read_meta(tmp_path)[0]["status"] == "completed"
+
+    def test_unknown_status_raises(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, overwrite=True)
+        with pytest.raises(ValueError, match="status must be one of"):
+            w.finish("done")
+        assert "status" not in read_meta(tmp_path)[0]
+
+    def test_later_write_metadata_keeps_status(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        w.finish()
+        w.write_metadata({"extra": 1})
+        y, a = read_meta(tmp_path)
+        assert y["status"] == a["status"] == "completed" and y["extra"] == 1
+
+
+class TestStreamingWriterRunMetadata:
+
+    def test_metadata_before_close(self, tmp_path):
+        sw = StreamingWriter(root=tmp_path, readouts={"x": (), "s": (3,)}, tags=["mon"],
+                             meta={"operator": "N"})
+        sw.append({"x": 1.0, "s": np.ones(3)})
+        y, a = read_meta(tmp_path)
+        for m in (y, a):
+            assert m["operator"] == "N" and m["tags"] == ["mon"] and m["readouts"] == {"x": [], "s": [3]}
+            assert "started" in m and "status" not in m
+        assert a["zarro"]["kind"] == "monitor"
+
+    def test_close_records_end(self, tmp_path):
+        sw = StreamingWriter(root=tmp_path, readouts={"x": ()}, meta={"operator": "N"})
+        sw.append({"x": 1.0})
+        sw.close({"note": "n"}, status="interrupted")
+        y, a = read_meta(tmp_path)
+        for m in (y, a):
+            assert m["status"] == "interrupted" and m["count"] == 1 and m["note"] == "n"
+            assert m["operator"] == "N" and "started" in m and m["duration_s"] >= 0
+
+    def test_close_default_completed_and_bad_status(self, tmp_path):
+        sw = StreamingWriter(root=tmp_path, readouts={"x": ()})
+        with pytest.raises(ValueError, match="status must be one of"):
+            sw.close(status="ok")
+        sw.close()
+        assert read_meta(tmp_path)[0]["status"] == "completed"
+
+
+class TestScanSchema:
+
+    def test_default_raster_in_manifest_and_meta(self, tmp_path):
+        w = ZarrWriter(root=tmp_path, schema=make_2d_schema(), overwrite=True, initialize_arrays=True)
+        y, a = read_meta(tmp_path)
+        assert a["zarro"]["scan"] == "raster" and y["scan"] == "raster"
+
+    def test_snake(self):
+        s = MeasurementSchema(control=[AxisSpecs([ControlVar("a", np.arange(2.0))])],
+                              readout=[ReadoutSpecs("x", DataKind.SCALAR)], scan="snake")
+        assert s.manifest["scan"] == "snake"
+
+    def test_unknown_scan_raises(self):
+        with pytest.raises(ValueError, match="scan must be one of"):
+            MeasurementSchema(control=[AxisSpecs([ControlVar("a", np.arange(2.0))])],
+                              readout=[ReadoutSpecs("x", DataKind.SCALAR)], scan="zigzag")

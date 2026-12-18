@@ -1,4 +1,9 @@
-# zarro
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/zarro-logo-dark.svg">
+    <img src="docs/assets/zarro-logo.svg" alt="zarro" width="360">
+  </picture>
+</p>
 
 A Python package for structured experimental data saving, built on [Zarr v3](https://zarr.readthedocs.io/) with automatic sharding. Designed for multi-dimensional parameter sweeps with mixed readout types (scalars, traces, images).
 

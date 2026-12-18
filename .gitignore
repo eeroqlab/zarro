@@ -1,10 +1,12 @@
 # Other files and folders
 .settings/
 .vscode/
+.claude/
+.pytest_cache/
 *egg-info/
+*data/
 build/
 dev/
-*data/
 zeroheliumkit/eeroq/
 _autosummary/
 

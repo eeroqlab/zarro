@@ -5,13 +5,14 @@ from .core import (
     ControlVar,
     AxisSpecs,
     ReadoutSpecs,
+    TrailingDim,
     MeasurementSchema,
     ZarrWriter,
     NpzWriter,
     ExperimentID,
     StreamingWriter
 )
-from .reader import Vault, VaultError, open_vault
+from .reader import Vault, VaultError, open_vault, upgrade_vault
 
 __all__ = [
     "__version__",
@@ -20,6 +21,7 @@ __all__ = [
     "ControlVar",
     "AxisSpecs",
     "ReadoutSpecs",
+    "TrailingDim",
     "MeasurementSchema",
     "ZarrWriter",
     "NpzWriter",
@@ -28,4 +30,5 @@ __all__ = [
     "Vault",
     "VaultError",
     "open_vault",
+    "upgrade_vault",
 ]

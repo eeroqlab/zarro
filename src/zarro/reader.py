@@ -9,8 +9,12 @@ The reader only needs numpy, zarr and pyyaml. It understands what zarro writes:
   array and one array per readout that grows along time.
 
 A run can be opened while it is still being written. Zarr fills points that have
-not been written with ``0.0``, so :meth:`Vault.written_mask` tells written from
-unwritten points, and :meth:`Vault.values` returns NaN for the latter.
+not been written with the array's fill value: NaN for float readouts written by
+this version, ``0.0`` in older vaults. :meth:`Vault.written_mask` tells written
+from unwritten points, and :meth:`Vault.values` returns NaN for the latter.
+
+Vaults also record xarray dimension names in each array's ``zarr.json``, so plain
+``xarray.open_zarr`` can read them; :func:`upgrade_vault` adds them to older vaults.
 
 Example
 -------
@@ -20,6 +24,7 @@ Example
 >>> signal = run.values("signal")           # NaN where not written yet
 """
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,23 +32,30 @@ import numpy as np
 import yaml
 import zarr
 
+from . import _dims, _meta
 from ._runs import ID_NAME, find_runs, list_dirs
 
-__all__ = ["Axis", "Readout", "Vault", "VaultError", "open_vault"]
+__all__ = ["Axis", "Readout", "Vault", "VaultError", "open_vault", "upgrade_vault"]
 
 
-_DIM_NAMES = ("sweep", "step", "frame", "volume")
+_DIM_NAMES = ("sweep", "step", "frame")   # no "volume": that is a readout kind
 
 
 def _dim_name(d: int, n_dims: int) -> str:
     """Human-readable role name for grid dimension *d* out of *n_dims* total.
 
     The last axis (highest index) is always "sweep", the second-to-last is
-    "step", etc. — matching zarro's writing convention where the innermost
-    loop has the highest axis index.
+    "step", then "frame"; further dims are "dim{d}". This matches zarro's
+    writing convention where the innermost loop has the highest axis index.
     """
     reverse = n_dims - 1 - d
     return _DIM_NAMES[reverse] if reverse < len(_DIM_NAMES) else f"dim{d}"
+
+
+def _sweep_label(ndim: int) -> str:
+    """"1D sweep", "2D step sweep", "3D frame sweep", "4D sweep", ..."""
+    role = _dim_name(0, ndim)   # slowest loop = highest-level name
+    return f"{ndim}D {role} sweep" if 1 < ndim <= len(_DIM_NAMES) else f"{ndim}D sweep"
 
 
 class VaultError(Exception):
@@ -72,10 +84,9 @@ class Readout:
     """One recorded readout. ``shape`` is the trailing shape: ``()`` for a scalar."""
 
     name: str
-    kind: str  # "scalar" | "trace" | "image"
+    kind: str  # "scalar" | "trace" | "image" | "volume" | "array"
     shape: tuple[int, ...]
     unit: str | list[str] | None = None
-    contains: str | list[str] | None = None
     trailing_dims: tuple[str, ...] = ()
     # Ordered trailing dimension names (e.g. ("component", "freq")).
     # Coordinate values are in Vault.trailing_coords[name][dim_name].
@@ -83,15 +94,11 @@ class Readout:
 
 def load_yaml(path: Path) -> dict:
     """Return the file's mapping, or ``{}`` if it is missing or half-written."""
-    try:
-        data = yaml.safe_load(path.read_text())
-    except (OSError, yaml.YAMLError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    return _meta.read_yaml(path)
 
 
 def _infer_kind(trailing: tuple[int, ...]) -> str:
-    return ("scalar", "trace", "image")[min(len(trailing), 2)]
+    return _dims.readout_kind(len(trailing))
 
 
 def _print_table(rows, headers, title) -> None:
@@ -110,7 +117,8 @@ def _legacy_manifest(group, metadata: dict, kind: str, control: dict | None, rea
 
     All old-format handling lives here: list- and dict-style control metadata,
     the ``metadata["schema"]`` nesting, the ``control=``/``readouts=`` fallbacks
-    and shape/kind inference from the arrays themselves.
+    shape/kind inference from the arrays themselves, and an old list-valued
+    ``contains`` (component labels) turned into a ``component`` trailing dim.
     """
     schema = metadata.get("schema") if isinstance(metadata.get("schema"), dict) else {}
 
@@ -137,13 +145,20 @@ def _legacy_manifest(group, metadata: dict, kind: str, control: dict | None, rea
         if name not in group:
             continue
         shape = tuple(group[name].shape[lead:])
+        unit = spec.get("unit")
+        dims = spec.get("trailing_dims") or []
+        contains = spec.get("contains")   # pre-trailing_dims vaults: a list of component labels
+        if not dims and isinstance(contains, list) and shape:
+            component = {"name": "component", "values": list(contains)}
+            if isinstance(unit, list) and len(unit) == len(contains):   # old parallel per-label units
+                component["data_units"], unit = unit, None
+            dims = [component]
         out.append({
             "name": name,
             "kind": spec.get("kind") or _infer_kind(shape),
             "shape": list(shape),
-            "unit": spec.get("unit"),
-            "contains": spec.get("contains"),
-            "trailing_dims": spec.get("trailing_dims") or [],
+            "unit": unit,
+            "trailing_dims": dims,
         })
     return {"version": 1, "kind": kind, "axes": axes, "readouts": out}
 
@@ -160,7 +175,7 @@ class Vault:
         not record its own control axes (for example because ``metadata.yaml`` is
         gone and the zarr attributes were never written).
     readouts : dict, optional
-        ``{name: {"kind", "unit", "shape", "contains"}}`` to use when the vault
+        ``{name: {"kind", "unit", "shape", "trailing_dims"}}`` to use when the vault
         does not record its own readout specs.
 
     Attributes
@@ -198,7 +213,8 @@ class Vault:
         self.readouts: dict[str, Readout] = {}
         self.trailing_coords: dict[str, dict[str, np.ndarray]] = {}
         self.trailing_units: dict[str, dict[str, list]] = {}
-        # {readout_name: {dim_name: ["Hz","dBm","deg"]}} — per-label units for component dims
+        # {readout_name: {dim_name: ["Hz","dBm","deg"]}} — data units per label (component dims)
+        self._dim_unit: dict[str, dict[str, str]] = {}   # unit of a trailing axis' coordinate values
 
         if manifest is None:
             try:
@@ -207,6 +223,8 @@ class Vault:
                 raise VaultError(f"{self.path}: {exc}") from None
         self._build_axes(manifest["axes"])
         self._build_readouts(manifest["readouts"])
+        # visiting order of the sweep grid; vaults without the key were written as raster
+        self.scan: str | None = (manifest.get("scan") or "raster") if self.kind == "sweep" else None
 
     # ── structure ─────────────────────────────────────────────────────
 
@@ -231,17 +249,22 @@ class Vault:
                 kind=r["kind"],
                 shape=tuple(r["shape"]),
                 unit=r.get("unit"),
-                contains=r.get("contains"),
                 trailing_dims=tuple(td["name"] for td in dims),
             )
             for td in dims:
                 dim = td["name"]
-                if f"{name}.{dim}" in self._group:     # numeric coords live in their own array
-                    self.trailing_coords.setdefault(name, {})[dim] = np.asarray(self._group[f"{name}.{dim}"][:])
+                if f"{name}.{dim}" in self._group:     # values stored as their own array
+                    values = np.asarray(self._group[f"{name}.{dim}"][:])
+                    if values.dtype.kind not in "iufc":    # string labels: zarr returns StringDType
+                        values = np.array([str(v) for v in values])
+                    self.trailing_coords.setdefault(name, {})[dim] = values
                 elif isinstance(td.get("values"), list):   # string labels live in the manifest
                     self.trailing_coords.setdefault(name, {})[dim] = np.asarray(td["values"])
-                if isinstance(td.get("units"), list):
-                    self.trailing_units.setdefault(name, {})[dim] = td["units"]
+                data_units = td.get("data_units", td.get("units"))   # "units": vaults before the rename
+                if isinstance(data_units, list):
+                    self.trailing_units.setdefault(name, {})[dim] = data_units
+                if isinstance(td.get("unit"), str):
+                    self._dim_unit.setdefault(name, {})[dim] = td["unit"]
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -263,6 +286,56 @@ class Vault:
         n = len(self.shape)
         return [_dim_name(d, n) for d in range(n)]
 
+    # ── run outcome (read from metadata when the vault was opened) ────
+
+    @property
+    def status(self) -> str | None:
+        """How the run ended: "completed", "stopped", "error" or "interrupted"; None while it is
+        running, or when its process died before recording an end."""
+        status = self.metadata.get("status")
+        return status if isinstance(status, str) else None
+
+    @property
+    def is_complete(self) -> bool:
+        return self.status == "completed"
+
+    @property
+    def started(self):
+        """Start time as a datetime (timezone-aware when the file has a UTC offset), or None."""
+        return _meta.parse_time(self.metadata.get("started"))
+
+    @property
+    def finished(self):
+        """End time as a datetime, or None while running or for older runs."""
+        return _meta.parse_time(self.metadata.get("finished"))
+
+    @property
+    def duration(self) -> float | None:
+        """Run time in seconds: ``duration_s``, else finished − started, else None."""
+        value = self.metadata.get("duration_s")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+        return _meta.seconds_between(self.started, self.finished)
+
+    def scan_order(self) -> np.ndarray:
+        """For every grid position, the step at which it is visited (shaped like the grid).
+
+        ``"raster"``: C order. ``"snake"``: grid axis k > 0 runs backwards while the loop
+        counter of axis k−1 is odd; axis 0 always runs forwards. Monitors: sample order.
+        """
+        grid = self.shape
+        steps = np.arange(int(np.prod(grid))).reshape(grid)
+        if self.scan != "snake" or len(grid) < 2:
+            return steps
+        counters = np.indices(grid)
+        positions = tuple(
+            np.where(counters[k - 1] % 2 == 1, n - 1 - counters[k], counters[k]) if k else counters[0]
+            for k, n in enumerate(grid)
+        )
+        order = np.empty_like(steps)
+        order[positions] = steps
+        return order
+
     @property
     def time(self) -> np.ndarray:
         """Unix timestamps of a monitor run, one per sample."""
@@ -273,16 +346,16 @@ class Vault:
     # ── data ──────────────────────────────────────────────────────────
 
     def read(self, name: str, selection=Ellipsis, *, component: str | None = None) -> np.ndarray:
-        """Read a readout, indexed like the sweep grid, with ``0.0`` where nothing is written yet.
+        """Read a readout, indexed like the sweep grid, raw: unwritten points hold the fill value
+        (NaN for float readouts written by this version, ``0.0`` in older vaults).
 
         Parameters
         ----------
         component : str, optional
-            For IMAGE readouts whose ``contains`` is a list of named layers,
-            select one layer by name.  Returns the array with that layer's
-            trailing dimension removed.  Example: ``component="mag"`` on a
-            readout with ``contains=['fpts', 'mag', 'phase']`` and shape
-            ``(3, 1601)`` gives an array of shape ``(sweep_grid..., 1601)``.
+            For readouts with a trailing dim named ``"component"``, select one
+            label by name and drop that dimension.  Example: ``component="mag"``
+            on a readout with components ``['mag', 'phase']`` and shape
+            ``(2, 1601)`` gives an array of shape ``(sweep_grid..., 1601)``.
         """
         raw = np.asarray(self._group[name][selection])
         if component is not None:
@@ -291,27 +364,16 @@ class Vault:
 
     def _select_component(self, name: str, component: str, data: np.ndarray) -> np.ndarray:
         r = self.readouts.get(name)
-        contains = r.contains if r is not None else None
-        if not isinstance(contains, list):
-            # fall back to trailing_coords "component" labels (set via trailing_dims)
-            comp_labels = self.trailing_coords.get(name, {}).get("component")
-            if comp_labels is not None:
-                contains = list(comp_labels)
-            else:
-                raise VaultError(
-                    f"readout '{name}' has no named components "
-                    f"(contains={contains!r}); component= is only valid when contains is a list"
-                )
-        if component not in contains:
+        labels = self.trailing_coords.get(name, {}).get("component")
+        if r is None or labels is None or "component" not in r.trailing_dims:
             raise VaultError(
-                f"component '{component}' not found in '{name}'; "
-                f"available: {contains}"
+                f"readout '{name}' has no named components: component= needs a trailing dim named 'component'"
             )
-        idx = contains.index(component)
-        # Layer axis = first trailing dim = data.ndim - n_trailing.
-        # Works for TRACE with shape=(n_layers,) and IMAGE with shape=(n_layers, n_pts).
-        n_trailing = len(r.shape) if r is not None else 2
-        return np.take(data, idx, axis=data.ndim - n_trailing)
+        labels = [str(label) for label in labels]
+        if component not in labels:
+            raise VaultError(f"component '{component}' not found in '{name}'; available: {labels}")
+        axis = data.ndim - len(r.shape) + r.trailing_dims.index("component")
+        return np.take(data, labels.index(component), axis=axis)
 
     def values(self, name: str, *, component: str | None = None) -> np.ndarray:
         """Whole readout as floats, NaN where nothing has been written yet.
@@ -319,7 +381,7 @@ class Vault:
         Parameters
         ----------
         component : str, optional
-            Select one named layer of an IMAGE readout (see :meth:`read`).
+            Select one label of the ``"component"`` trailing dim (see :meth:`read`).
         """
         raw = self.read(name, component=component)
         out = raw.astype(raw.dtype if raw.dtype.kind == "f" else float)
@@ -332,30 +394,47 @@ class Vault:
     def written_mask(self, name: str, order: np.ndarray | None = None) -> np.ndarray:
         """Boolean array over the sweep grid: True where the point has been written.
 
-        This is an estimate, because zarr does not store chunks that equal the
-        fill value ``0.0``. If you know the run finished, every point is written
-        and you don't need it. Monitor runs are always fully written.
+        Monitor runs are always fully written.
 
-        - Scalars are stored in plain chunks, so a point counts as written when
-          its chunk file exists.
-        - Trace and image readouts are stored in shards, so a point counts as
-          written when any of its values is non-zero.
-        - Points are assumed to be written in a fixed order, and every point
-          visited before the last one found is also counted as written. A real
-          ``0.0`` inside the scanned region therefore stays visible, but zeros
-          after the last non-zero point cannot be told from unwritten ones.
+        - Float readouts written by this version have fill value NaN. Every write
+          stores a whole readout, so a point counts as written when the first
+          value of its readout is not NaN; only that value is read, one chunk per
+          point. This works for any scan order. A real ``0.0`` counts as written;
+          a readout whose first value is a real NaN counts as unwritten.
+        - Older vaults (and integer readouts) have fill value ``0.0``, and zarr
+          does not store chunks equal to it, so the mask is an estimate. For a
+          completed run (:attr:`is_complete`) every point counts as written.
+          Otherwise, scalars are stored in plain chunks: a point counts as written
+          when its chunk file exists; trace and image readouts are stored in
+          shards: a point counts as written when any of its values is non-zero.
+          Then every point visited before the last one found also counts as
+          written (in :meth:`scan_order`), so a genuine ``0.0`` inside the scanned
+          region stays visible; zeros after the last one found cannot be told
+          from unwritten points.
 
         Parameters
         ----------
         order : integer array shaped like the grid, optional
-            For every grid position, the step at which it is written. The
-            default is C order, which is right for a plain nested sweep.
+            For every grid position, the step at which it is written. Default:
+            :meth:`scan_order` (from the vault's ``scan``). Passing it also applies
+            the "visited before the last one found" rule to NaN-filled readouts.
         """
         grid = self.shape
         if self.kind == "monitor":
             return np.ones(grid, dtype=bool)
         array = self._group[name]
-        if array.shards is None:
+        fill = array.fill_value
+        nan_fill = array.dtype.kind == "f" and fill is not None and np.isnan(fill)
+        if nan_fill:
+            # every write stores a whole readout, so its first value tells; reading one value
+            # per point touches one chunk per point instead of the whole (possibly GB) array
+            first = (Ellipsis,) + (0,) * (array.ndim - len(grid))
+            mask = ~np.isnan(np.asarray(array[first]))
+            if order is None:
+                return mask   # exact: no ordering assumption, so any scan pattern is right
+        elif self.is_complete:
+            return np.ones(grid, dtype=bool)
+        elif array.shards is None:
             mask = self._chunk_mask(name, array, grid)
         else:
             data = np.asarray(array[...])
@@ -363,7 +442,7 @@ class Vault:
             mask = (data != 0).any(axis=trailing) if trailing else data != 0
         if mask.any():
             if order is None:
-                order = np.arange(mask.size).reshape(grid)
+                order = self.scan_order()
             mask |= order <= order[mask].max()
         return mask
 
@@ -410,18 +489,17 @@ class Vault:
         Trailing dimension names and coordinate values are resolved in this order:
 
         1. ``trailing_dims`` stored in the vault (written via ``ReadoutSpecs.trailing_dims``).
+           A trailing dim's ``unit`` goes to its coordinate's ``attrs["units"]``.
         2. ``trailing_coords`` keyword argument — a ``{dim_name: array}`` dict
            supplied by the caller (useful for older vaults that predate option 1).
-        3. ``contains`` as a list → first trailing dim named ``"component"``
-           with those labels as coordinate values.
-        4. Generic fallback: ``"sample"`` (1 trailing dim) or ``"row"`` / ``"col"``
-           (2 trailing dims, unselected IMAGE).
+        3. Generic fallback: ``"sample"`` (1 trailing dim) or ``"row"`` / ``"col"``
+           (2 trailing dims).
 
         Parameters
         ----------
         component : str, optional
-            Select one named layer of an IMAGE readout before wrapping (see
-            :meth:`read`).  The layer dimension is removed from the result.
+            Select one label of the ``"component"`` trailing dim before wrapping
+            (see :meth:`read`).  That dimension is removed from the result.
         trailing_coords : dict, optional
             ``{dim_name: array}`` mapping to attach as coordinates on trailing
             dimensions.  Applied in insertion order to the trailing axes.
@@ -450,8 +528,8 @@ class Vault:
         # Priority 1: trailing_dims stored in vault
         vault_td = rd.trailing_dims if rd is not None else ()
         # After component= selection the component dim is gone; remove it
-        if component is not None and vault_td and vault_td[0] == "component":
-            vault_td = vault_td[1:]
+        if component is not None:
+            vault_td = tuple(d for d in vault_td if d != "component")
         vault_tc = self.trailing_coords.get(name, {})
 
         if vault_td:
@@ -476,18 +554,9 @@ class Vault:
             while len(dims) - n_grid < n_trailing:
                 dims.append(f"dim_{len(dims)}")
 
-        # Priority 3: contains as list → component dim
-        elif rd is not None and isinstance(rd.contains, list) and component is None:
-            dims.append("component")
-            coords["component"] = np.asarray(rd.contains)
-            if n_trailing == 2:
-                dims.append("sample")
-
-        # Priority 4: generic fallback
-        elif n_trailing == 1:
-            dims.append("sample")
-        elif n_trailing == 2:
-            dims.extend(["row", "col"])
+        # Priority 3: generic fallback (sample / row, col / dim0, dim1, ...)
+        else:
+            dims.extend(_dims.generic_trailing(n_trailing))
 
         # ── build DataArray ───────────────────────────────────────────────
         da = xr.DataArray(data, dims=dims, coords=coords)
@@ -497,6 +566,9 @@ class Vault:
                 da.coords[ax.name].attrs["units"] = ax.unit
         if self.kind == "monitor":
             da.coords["time"].attrs["units"] = "s (unix epoch)"
+        for dim_name, unit in self._dim_unit.get(name, {}).items():
+            if dim_name in da.coords:
+                da.coords[dim_name].attrs["units"] = unit
         if rd is not None and rd.unit:
             da.attrs["units"] = rd.unit
         da.attrs["long_name"] = name
@@ -519,17 +591,22 @@ class Vault:
     def snapshot(self) -> None:
         """Print a human-readable summary of the vault."""
         shape_str = "x".join(map(str, self.shape))
-        date = self.metadata.get("date", "—")
+        date = self.metadata.get("started") or self.metadata.get("date", "—")
         tags_str = ", ".join(self.tags) if self.tags else "—"
         ndim = len(self.shape)
         if self.kind == "sweep":
-            outermost = _dim_name(0, ndim)   # slowest loop = highest-level name
-            kind_str = f"{ndim}D {outermost} sweep" if ndim > 1 else "1D sweep"
+            kind_str = _sweep_label(ndim)
         else:
             kind_str = self.kind
 
         print(f"Kind:  {kind_str:<18}  Shape: {shape_str:<12}  Date: {date}")
         print(f"Tags:  {tags_str}")
+        status = self.status or "— (running, or ended without a status)"
+        if self.duration is not None:
+            status += f" after {self.duration:.1f} s"
+        if self.kind == "sweep" and self.scan != "raster":
+            status += f"  Scan: {self.scan}"
+        print(f"Status: {status}")
         print(f"Path:  {self.path}")
 
         if self.kind == "sweep":
@@ -553,22 +630,38 @@ class Vault:
                 r.kind,
                 str(r.shape) if r.shape else "()",
                 r.unit if r.unit is not None else "—",
-                r.contains if r.contains is not None else "—",
+                self._dims_label(name),
             ]
             for name, r in self.readouts.items()
         ]
         _print_table(
             readout_rows,
-            headers=["name", "kind", "shape", "unit", "contains"],
+            headers=["name", "kind", "shape", "unit", "dims"],
             title="Readouts",
         )
+
+    def _dims_label(self, name: str) -> str:
+        """Trailing dims for snapshot(), e.g. ``component[mag (dB), phase (deg)], freq (Hz)``."""
+        parts = []
+        for dim in self.readouts[name].trailing_dims:
+            text = dim
+            labels = self.trailing_coords.get(name, {}).get(dim)
+            if labels is not None and labels.dtype.kind in "US":
+                data_units = self.trailing_units.get(name, {}).get(dim)
+                items = ([f"{label} ({u})" for label, u in zip(labels, data_units)]
+                         if data_units else [str(label) for label in labels])
+                text += f"[{', '.join(items)}]"
+            unit = self._dim_unit.get(name, {}).get(dim)
+            if unit:
+                text += f" ({unit})"
+            parts.append(text)
+        return ", ".join(parts) or "—"
 
     def __repr__(self) -> str:
         shape = "x".join(map(str, self.shape))
         ndim = len(self.shape)
         if self.kind == "sweep":
-            outermost = _dim_name(0, ndim)
-            kind_str = f"{ndim}D {outermost} sweep" if ndim > 1 else "1D sweep"
+            kind_str = _sweep_label(ndim)
         else:
             kind_str = self.kind
         return f"{type(self).__name__}({self.path.name!r}, {kind_str}, shape={shape})"
@@ -605,3 +698,75 @@ def open_vault(path: str | Path) -> Vault:
                     f"ambiguous experiment ID '{stem}': found {names}"
                 )
     return Vault(path)
+
+
+def upgrade_vault(path: str | Path, *, dry_run: bool = False) -> list[str]:
+    """Add xarray dimension names and units to a vault written before zarro recorded them,
+    so plain ``xarray.open_zarr`` (and tools built on it) can open it.
+
+    Only metadata changes: missing ``dimension_names`` and missing ``units``/``coordinates``
+    attributes are added to each array's ``zarr.json``; dimension names or attributes already
+    there are kept. Component labels that live only in the metadata are also written as small
+    ``"{readout}.{dim}"`` string arrays. No data is rewritten and fill values stay as they
+    were, so unwritten points of an unfinished old run still read as ``0.0`` outside zarro.
+    Running it again changes nothing.
+
+    *path* is anything :func:`open_vault` accepts. Returns one line per change (what would
+    change when ``dry_run=True``).
+    """
+    run = open_vault(path)
+    group = run._group
+    plan: dict[str, tuple[list[str], dict]] = {}   # array name -> (dimension_names, attributes)
+
+    if run.kind == "monitor":
+        lead, coordinates = [_dims.TIME_DIM], "_time"
+        plan["_time"] = (lead, {"units": _dims.TIME_UNITS})
+    else:
+        by_dim: dict[int, list[Axis]] = {}
+        for ax in run.axes.values():
+            by_dim.setdefault(ax.dim, []).append(ax)
+        axes = [[ax.name for ax in by_dim[d]] for d in sorted(by_dim)]
+        lead, coordinates = _dims.grid_dims(axes), _dims.coordinates_attr(axes)
+        for d, dim in zip(sorted(by_dim), lead):
+            for ax in by_dim[d]:
+                plan[ax.name] = ([dim], _dims.array_attrs(ax.unit))
+
+    labels: dict[str, np.ndarray] = {}
+    for name, r in run.readouts.items():
+        n_trailing = group[name].ndim - len(lead)
+        plan[name] = (lead + _dims.trailing_dims(name, r.trailing_dims, n_trailing),
+                      _dims.array_attrs(r.unit, coordinates))
+        for dim in r.trailing_dims:
+            key = f"{name}.{dim}"
+            if key in group:
+                plan[key] = ([key], _dims.array_attrs(run._dim_unit.get(name, {}).get(dim)))
+            elif dim in run.trailing_coords.get(name, {}):
+                labels[key] = run.trailing_coords[name][dim]
+    for key in group.array_keys():   # anything else, e.g. arrays from add_array/dump
+        plan.setdefault(key, (_dims.generic_dims(key, group[key].ndim), {}))
+
+    changes = []
+    for key, (dims, attrs) in plan.items():
+        meta_path = run.path / "vault.zarr" / key / "zarr.json"
+        meta = json.loads(meta_path.read_text())
+        old_attrs = meta.get("attributes") or {}
+        added = {k: v for k, v in attrs.items() if k not in old_attrs}
+        set_dims = not meta.get("dimension_names")
+        if not set_dims and not added:
+            continue
+        what = ([f"dimension_names={dims}"] if set_dims else []) + [f"{k}={v!r}" for k, v in added.items()]
+        changes.append(f"{key}: " + ", ".join(what))
+        if not dry_run:
+            if set_dims:
+                meta["dimension_names"] = dims
+            meta["attributes"] = {**old_attrs, **added}
+            meta_path.write_text(json.dumps(meta, indent=2))
+
+    if labels:
+        writable = None if dry_run else zarr.open_group(str(run.path / "vault.zarr"), mode="r+")
+        for key, values in labels.items():
+            changes.append(f"{key}: new label array {[str(v) for v in values]}")
+            if writable is not None:
+                arr = writable.create_array(name=key, shape=values.shape, dtype=str, dimension_names=[key])
+                arr[:] = np.asarray(values, dtype=str)
+    return changes

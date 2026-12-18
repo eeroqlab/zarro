@@ -1,5 +1,4 @@
 import yaml
-import warnings
 import numpy as np
 import zarr
 import json
@@ -7,9 +6,10 @@ import json
 from datetime import datetime
 from enum import StrEnum
 from typing import Optional
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import _dims, _meta
 from ._runs import latest_run_id, list_dirs
 
 
@@ -26,9 +26,16 @@ def serialize(x):
 
 
 class DataKind(StrEnum):
-    SCALAR = "scalar"
-    TRACE = "trace"
-    IMAGE = "image"
+    """Shape of one readout per grid point: 0-D scalar up to a 4-D array."""
+    SCALAR = "scalar"   # ()
+    TRACE = "trace"     # (N,)
+    IMAGE = "image"     # (H, W)
+    VOLUME = "volume"   # 3-D, e.g. (gate1, gate2, freq) or (component, gate, freq)
+    ARRAY = "array"     # 4-D, e.g. (component, gate1, gate2, freq)
+
+
+# A readout larger than this per grid point is chunked inside the readout (see _split_readout)
+MAX_CHUNK_BYTES = 1024 * 1024
 
 class WriteType(StrEnum):
     POINTWISE = "pointwise"
@@ -80,81 +87,110 @@ class AxisSpecs:
         return [c.name for c in self.controls]
 
 
+@dataclass(eq=False)
+class TrailingDim:
+    """One named trailing axis of a readout, e.g. a frequency axis or a set of component labels.
+
+    Args:
+        name:       dimension name, used in to_xarray and as "{readout}.{name}" for stored values.
+        unit:       unit of the axis coordinate values, e.g. "Hz" for a frequency axis.
+        data_units: unit of the measured data in each labelled slice, one per value,
+                    e.g. ["dB", "deg"] for values ["mag", "phase"]. Use either unit or data_units.
+        values:     coordinate values, stored as a "{readout}.{name}" array in vault.zarr
+                    (numbers or string labels); string labels are also kept in the metadata.
+    """
+    name: str
+    unit: Optional[str] = None
+    data_units: Optional[list[str]] = None
+    values: Optional[list | np.ndarray] = None
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError(f"TrailingDim name must be a non-empty string, got {self.name!r}")
+        if self.unit is not None and self.data_units is not None:
+            raise ValueError(
+                f"trailing dim '{self.name}': give unit (axis values) or data_units (data per slice), not both"
+            )
+        if self.values is not None:
+            arr = np.asarray(self.values)
+            if arr.ndim != 1:
+                raise ValueError(f"trailing dim '{self.name}': values must be 1-D, got shape {arr.shape}")
+            if arr.dtype.kind in "US":
+                self.values = arr.tolist()
+        if self.data_units is not None:
+            if not isinstance(self.data_units, (list, tuple)):
+                raise ValueError(f"trailing dim '{self.name}': data_units must be a list, one unit per value")
+            self.data_units = list(self.data_units)
+
+    @property
+    def size(self) -> Optional[int]:
+        return None if self.values is None else len(self.values)
+
+    @property
+    def numeric_values(self) -> Optional[np.ndarray]:
+        """Values stored as a zarr array; None for string labels or no values."""
+        if self.values is None:
+            return None
+        arr = np.asarray(self.values)
+        return arr if np.issubdtype(arr.dtype, np.number) else None
+
+    def to_meta(self) -> dict:
+        """Entry stored in the manifest and metadata.yaml; numeric values live in zarr instead."""
+        meta = {"name": self.name}
+        if self.unit is not None:
+            meta["unit"] = self.unit
+        if self.data_units is not None:
+            meta["data_units"] = self.data_units
+        if self.values is not None and self.numeric_values is None:
+            meta["values"] = list(self.values)
+        return meta
+
+
 @dataclass(slots=True)
 class ReadoutSpecs:
     name: str
     kind: DataKind
     unit: Optional[str] = None
-    shape: Optional[tuple[int, ...]] = None  # For trace/array data, specify the shape of the trailing dimensions (e.g. trace length or image height/width)
-    contains: Optional[str | list[str]] = None
-    trailing_dims: Optional[list[dict]] = None
-    # trailing_dims: ordered list of dicts describing trailing dimensions, e.g.:
-    #   [{"name": "component", "values": ["mag", "phase"], "units": ["Hz", "dBm"]},
-    #    {"name": "freq", "unit": "Hz", "values": np.linspace(4e9, 8e9, 1601)}]
-    # Numeric value arrays are stored in vault.zarr as "{readout_name}.{dim_name}".
-    # String value arrays (e.g. component labels) go into metadata only.
-    # "units" (list) on a component dim gives per-label units; exposed in to_xarray attrs.
+    shape: Optional[tuple[int, ...]] = None  # trailing shape: () for scalars, (N,) for traces, (H, W) for images
+    trailing_dims: Optional[list[TrailingDim]] = None  # names, coordinates and units of the trailing axes, in order
 
     def __post_init__(self):
         self.kind = DataKind(self.kind)
         if self.shape is not None:
             self.shape = tuple(self.shape)
         shape = self.shape or ()
-        ndim = {DataKind.SCALAR: 0, DataKind.TRACE: 1, DataKind.IMAGE: 2}[self.kind]
+        ndim = _dims.KINDS.index(self.kind)
         if len(shape) != ndim:
             raise ValueError(
                 f"readout '{self.name}': kind '{self.kind}' needs a {ndim}-D shape, got shape={self.shape}"
             )
-
-        # contains as a list of labels on a trace/image is shorthand for a component dim
-        if isinstance(self.contains, list) and self.trailing_dims is None and shape:
-            self.trailing_dims = [{"name": "component", "values": list(self.contains)}]
         if self.trailing_dims is None:
             return
 
+        self.trailing_dims = list(self.trailing_dims)
+        for td in self.trailing_dims:
+            if not isinstance(td, TrailingDim):
+                raise TypeError(
+                    f"readout '{self.name}': trailing_dims entries must be TrailingDim, got "
+                    f"{type(td).__name__}; use TrailingDim(name, unit=..., data_units=..., values=...)"
+                )
         if len(self.trailing_dims) > len(shape):
             raise ValueError(
                 f"readout '{self.name}': {len(self.trailing_dims)} trailing_dims for shape {self.shape}"
             )
-        dims = []
         for i, td in enumerate(self.trailing_dims):
-            if not isinstance(td, dict) or not isinstance(td.get("name"), str):
-                raise ValueError(f"readout '{self.name}': each trailing_dims entry needs a string 'name'")
-            td = dict(td)
-            if td.get("values") is not None:
-                arr = np.asarray(td["values"])
-                if arr.ndim != 1 or len(arr) != shape[i]:
-                    raise ValueError(
-                        f"readout '{self.name}': trailing dim '{td['name']}' has values of shape "
-                        f"{arr.shape}, expected ({shape[i]},)"
-                    )
-                if arr.dtype.kind in "US":
-                    td["values"] = arr.tolist()
-            if td.get("units") is not None:
-                if not isinstance(td["units"], (list, tuple)) or len(td["units"]) != shape[i]:
-                    raise ValueError(
-                        f"readout '{self.name}': trailing dim '{td['name']}' needs {shape[i]} units"
-                    )
-                td["units"] = list(td["units"])
-            dims.append(td)
-        names = [td["name"] for td in dims]
+            if td.size is not None and td.size != shape[i]:
+                raise ValueError(
+                    f"readout '{self.name}': trailing dim '{td.name}' has values of shape "
+                    f"({td.size},), expected ({shape[i]},)"
+                )
+            if td.data_units is not None and len(td.data_units) != shape[i]:
+                raise ValueError(
+                    f"readout '{self.name}': trailing dim '{td.name}' needs {shape[i]} data_units"
+                )
+        names = [td.name for td in self.trailing_dims]
         if len(set(names)) != len(names):
             raise ValueError(f"readout '{self.name}': duplicate trailing dim names {names}")
-        self.trailing_dims = dims
-
-
-def _keep_in_meta(k: str, v) -> bool:
-    """Return True if a trailing_dim key-value pair should be stored in metadata.yaml."""
-    if k != "values":
-        return True
-    if isinstance(v, (list, tuple)):
-        return bool(v) and isinstance(v[0], str)
-    return False  # numpy array → goes in zarr
-
-
-def _meta_trailing_dims(spec: ReadoutSpecs) -> list[dict]:
-    """trailing_dims as stored in metadata: numeric value arrays are left out (they live in zarr)."""
-    return [{k: v for k, v in td.items() if _keep_in_meta(k, v)} for td in spec.trailing_dims or []]
 
 
 def _readout_manifest(spec: ReadoutSpecs) -> dict:
@@ -163,24 +199,47 @@ def _readout_manifest(spec: ReadoutSpecs) -> dict:
         "kind": str(spec.kind),
         "shape": list(spec.shape or ()),
         "unit": spec.unit,
-        "contains": spec.contains,
-        "trailing_dims": _meta_trailing_dims(spec),
+        "trailing_dims": [td.to_meta() for td in spec.trailing_dims or []],
     }
 
 
 def _write_trailing_coords(group, spec: ReadoutSpecs, overwrite: bool) -> None:
-    """Store numeric trailing-dim coordinates as "{readout}.{dim}" arrays; string labels stay in metadata."""
+    """Store trailing-dim values as "{readout}.{dim}" arrays (numbers, or string labels such as
+    "mag"/"phase"), each its own dimension coordinate so plain xarray labels the axis.
+    String labels are also kept in the manifest."""
     for td in spec.trailing_dims or []:
-        values = td.get("values")
+        if td.values is None:
+            continue
+        values = td.numeric_values
         if values is None:
-            continue
-        values = np.asarray(values)
-        if not np.issubdtype(values.dtype, np.number):
-            continue
+            values = np.asarray(td.values, dtype=str)
+        name = f"{spec.name}.{td.name}"
         arr = group.create_array(
-            name=f"{spec.name}.{td['name']}", shape=values.shape, dtype=values.dtype, overwrite=overwrite
+            name=name, shape=values.shape, dtype=values.dtype if values.dtype.kind != "U" else str,
+            dimension_names=[name], attributes=_dims.array_attrs(td.unit), overwrite=overwrite,
         )
         arr[:] = values
+
+
+def _split_readout(trailing: tuple[int, ...], itemsize: int) -> Optional[tuple[int, ...]]:
+    """Chunk shape inside one readout larger than MAX_CHUNK_BYTES, or None if it fits in one chunk.
+
+    Splits the leading trailing axes, keeping the last one whole, until a chunk fits:
+    float32 (100, 100, 1601) -> (1, 100, 1601); (2, 100, 100, 1601) -> (1, 1, 100, 1601).
+    """
+    if int(np.prod(trailing)) * itemsize <= MAX_CHUNK_BYTES:
+        return None
+    for k in range(1, len(trailing)):
+        chunk = (1,) * k + trailing[k:]
+        if int(np.prod(chunk)) * itemsize <= MAX_CHUNK_BYTES:
+            return chunk
+    return (1,) * (len(trailing) - 1) + trailing[-1:]
+
+
+def _readout_dims(name: str, spec, leading: list[str], n_trailing: int) -> list[str]:
+    """dimension_names of a readout array; spec is a ReadoutSpecs or a plain shape tuple."""
+    names = [td.name for td in spec.trailing_dims or []] if isinstance(spec, ReadoutSpecs) else []
+    return leading + _dims.trailing_dims(name, names, n_trailing)
 
 
 @dataclass(slots=True)
@@ -194,10 +253,14 @@ class MeasurementSchema:
             data kinds (scalar, trace, image), and optional units and shapes.
         writetype: specifies the expected write pattern for the data, which can be used to optimize chunking and sharding strategies.
             For example, if writetype is POINTWISE, the writer can optimize for individual point writes.
+        scan: order in which the grid is visited, recorded for readers: "raster" (plain nested loops,
+            default) or "snake" (grid axis k > 0 runs backwards while the loop counter of axis k-1 is
+            odd; axis 0 always runs forwards). Data is always stored at its coordinate position.
     """
     control: list[AxisSpecs]
     readout: list[ReadoutSpecs]
     writetype: WriteType = WriteType.POINTWISE
+    scan: str = "raster"
     meta: dict = field(init=False)
 
     @property
@@ -219,20 +282,25 @@ class MeasurementSchema:
             for d, ax in enumerate(self.control) for c in ax.controls
         ]
         readouts = [_readout_manifest(r) for r in self.readout]
-        return {"version": 2, "kind": "sweep", "axes": axes, "readouts": readouts}
+        return {"version": 2, "kind": "sweep", "scan": self.scan, "axes": axes, "readouts": readouts}
 
     def __post_init__(self):
-        readout_meta = {}
-        for r in self.readout:
-            specs = asdict(r)
-            specs.pop("name")
-            if r.trailing_dims:
-                specs["trailing_dims"] = _meta_trailing_dims(r)
-            readout_meta[r.name] = specs
+        if self.scan not in _meta.SCANS:
+            raise ValueError(f"scan must be one of {_meta.SCANS}, got {self.scan!r}")
+        readout_meta = {
+            r.name: {
+                "kind": r.kind,
+                "unit": r.unit,
+                "shape": r.shape,
+                "trailing_dims": None if r.trailing_dims is None else [td.to_meta() for td in r.trailing_dims],
+            }
+            for r in self.readout
+        }
 
         self.meta = {
             "control": self.axis_names,
-            "readout": readout_meta
+            "readout": readout_meta,
+            "scan": self.scan,
         }
 
 
@@ -308,9 +376,14 @@ class ZarrWriter:
         dtype (str): numpy dtype string for readout data arrays (default "float32"). Used for array creation and shard size estimation.
             Control-variable coordinate arrays are always stored as float64, so GHz-scale sweep points stay distinct.
         target_file_size_bytes (int): desired shard file size in bytes (default 1MB); used to compute shard shapes for trace/array data
-        overwrite (bool): if True, existing data will be overwritten; otherwise, it will be preserved and verified for consistency
+        overwrite (bool): if True, existing arrays are re-created and the run's metadata starts afresh;
+            otherwise existing arrays are kept and so are the run's metadata values (started, tags, ...).
+            It does not affect later metadata writes: write_metadata() and finish() always merge.
         initialize_arrays (bool): if True, Zarr arrays will be created at initialization based on the schema.
             If False, arrays can be created later using add_array(). Default is false.
+        meta (dict): metadata known when the run starts (sample, operator, ...), written to metadata.yaml and
+            the group attributes at initialization, together with "started" (timezone-aware ISO 8601,
+            unless meta gives one). See finish() for the end of the run.
 
     Example usage:
     writer = ZarrWriter(
@@ -330,9 +403,11 @@ class ZarrWriter:
     overwrite: bool = False
     initialize_arrays: bool = False  # Whether to create Zarr arrays at initialization based on the schema. If False, arrays can be created later using add_array().
     target_file_size_bytes: int = 5 * 1024 * 1024  # target ~5MB shards; adjust as needed
+    meta: Optional[dict] = None  # metadata known at start, written at initialization
 
     # Not user controlled
     _control_shape: tuple[int, ...] = field(init=False)
+    _started: Optional[str] = field(init=False, default=None)
 
     def __post_init__(self):
         self.root = Path(self.root)
@@ -348,19 +423,45 @@ class ZarrWriter:
             # Create/open arrays
             self._init_coord_arrays()
             self._init_data_arrays()
+        self._write_start_metadata()
+        if self.initialize_arrays:
             self.vault.attrs["zarro"] = serialize(self.schema.manifest)
-            # Write a small manifest (you can expand with full experiment metadata)
-            self.write_yaml()
+
+
+    def _write_start_metadata(self):
+        """metadata.yaml and group attributes at initialization: started, tags, the schema and meta.
+
+        A fresh run (overwrite=True) starts both afresh. A writer reopened on an existing run keeps
+        that run's values, "started" and "tags" included, except where meta sets them.
+        """
+        meta = dict(self.meta or {})
+        fresh = self.overwrite
+        existing = {} if fresh else {**dict(self.vault.attrs), **_meta.read_yaml(self.root / "metadata.yaml")}
+        self._started = str(meta.get("started") or existing.get("started") or _meta.now().isoformat())
+        data = serialize(meta | {"started": self._started})
+
+        yaml_defaults = {"tags": self.tags} | (self.schema.meta if self.schema is not None else {})
+        _meta.update_yaml(self.root / "metadata.yaml", data, defaults=serialize(yaml_defaults), replace=fresh)
+
+        attrs_defaults = serialize({"tags": self.tags} | ({"schema": self.schema.meta} if self.schema is not None else {}))
+        if fresh:
+            self.vault.attrs.put(attrs_defaults | data)
+        else:
+            current = dict(self.vault.attrs)
+            self.vault.attrs.update({k: v for k, v in attrs_defaults.items() if k not in current} | data)
 
 
     def _init_coord_arrays(self):
         """Initialize coordinate arrays for control variables."""
-        for ax in self.schema.control:
+        grid = _dims.grid_dims([ax.names for ax in self.schema.control])
+        for ax, dim in zip(self.schema.control, grid):
             for var in ax.controls:
                 arr = self.vault.create_array(
                     name=var.name,
                     shape=var.values.shape,
                     dtype="float64",  # float32 would merge distinct GHz-scale sweep points
+                    dimension_names=[dim],
+                    attributes=_dims.array_attrs(var.unit),
                     overwrite=self.overwrite,
                 )
                 arr[:] = np.asarray(var.values)
@@ -368,34 +469,29 @@ class ZarrWriter:
 
     def _init_data_arrays(self):
         """Initialize data arrays for measurement readouts."""
+        axes = [ax.names for ax in self.schema.control]
+        grid = _dims.grid_dims(axes)
+        coordinates = _dims.coordinates_attr(axes)
+        # NaN marks unwritten points (live or aborted runs) for any reader; integer dtypes keep 0
+        fill_value = np.nan if np.dtype(self.dtype).kind == "f" else None
+
+        n_grid = len(self._control_shape)
+        itemsize = np.dtype(self.dtype).itemsize
 
         for readout in self.schema.readout:
-
-            match readout.kind:
-                case DataKind.SCALAR:
-                    shape = self._control_shape
+            trailing = tuple(readout.shape or ())
+            shape = self._control_shape + trailing
+            inner = _split_readout(trailing, itemsize)
+            if inner is not None:
+                # large readout: one shard file per grid point, chunked inside the readout
+                shard_shape = (1,) * n_grid + trailing
+                chunk_shape = (1,) * n_grid + inner
+            else:
+                chunk_shape = self._get_chunk_shape() + trailing
+                if not trailing or self.schema.writetype == WriteType.ALL:
                     shard_shape = None
-                    chunk_shape = self._get_chunk_shape()
-
-                case DataKind.TRACE:
-                    shape = self._control_shape + (readout.shape[0],)
-                    if self.schema.writetype == WriteType.ALL:
-                        shard_shape = None
-                    else:
-                        shard_shape = self._get_shard_shape(shape, data_kind=DataKind.TRACE)
-                    chunk_shape = self._get_chunk_shape() + (readout.shape[0],)
-                    
-                # FIX: IMAGE was previously unhandled (raised NotImplementedError)
-                case DataKind.IMAGE:
-                    shape = self._control_shape + readout.shape  # readout.shape is (H, W)
-                    if self.schema.writetype == WriteType.ALL:
-                        shard_shape = None
-                    else:
-                        shard_shape = self._get_shard_shape(shape, data_kind=DataKind.IMAGE)
-                    chunk_shape = self._get_chunk_shape() + readout.shape
-
-                case _:
-                    raise NotImplementedError(f"Unsupported measurement kind: {readout.kind}")
+                else:
+                    shard_shape = self._get_shard_shape(shape, len(trailing))
 
             arr = self.vault.create_array(
                 name=readout.name,
@@ -403,6 +499,9 @@ class ZarrWriter:
                 shards=shard_shape,
                 chunks=chunk_shape,
                 dtype=self.dtype,  # FIX: use self.dtype instead of hardcoded "float32"
+                fill_value=fill_value,
+                dimension_names=_readout_dims(readout.name, readout, grid, len(shape) - len(grid)),
+                attributes=_dims.array_attrs(readout.unit, coordinates),
                 overwrite=self.overwrite,
             )
 
@@ -432,9 +531,10 @@ class ZarrWriter:
                 return shape
 
 
-    def _get_shard_shape(self, shape: tuple[int, ...], data_kind: DataKind) -> tuple[int, ...]:
+    def _get_shard_shape(self, shape: tuple[int, ...], n_trailing: int) -> tuple[int, ...]:
         """
         Compute the shard shape for a given array shape and target shard size.
+        The last n_trailing dims are the readout's own and are never split.
         """
         # Compute the total number of elements in the array
         total_elements = np.prod(shape)
@@ -457,24 +557,9 @@ class ZarrWriter:
             case WriteType.ALL:
                 return shape  # no sharding needed for full writes
 
-        match data_kind:
-            case DataKind.SCALAR:
-                true_shape = shape
-                shard_shape = compute_sharding(true_shape[index], num_shards)
-                shard_shape += true_shape[outro]
-
-            case DataKind.TRACE:
-                true_shape = shape[:-1]  # control dims only
-                shard_shape = compute_sharding(true_shape[index], num_shards)
-                shard_shape += true_shape[outro] + (shape[-1],)
-
-            # FIX: IMAGE was missing from this match (needed for _init_data_arrays IMAGE case)
-            case DataKind.IMAGE:
-                true_shape = shape[:-2]  # control dims only
-                shard_shape = compute_sharding(true_shape[index], num_shards)
-                shard_shape += true_shape[outro] + shape[-2:]
-
-        return shard_shape
+        n_grid = len(shape) - n_trailing
+        grid_shape = shape[:n_grid]  # control dims only
+        return compute_sharding(grid_shape[index], num_shards) + grid_shape[outro] + shape[n_grid:]
 
 
     def _write(self, index: tuple[int, ...], data: dict[str, np.ndarray], writetype: WriteType):
@@ -539,24 +624,19 @@ class ZarrWriter:
     def write_yaml(self, meta: dict[str, str] = None):
         """Write a simple YAML manifest with experiment metadata, including control axis names and readout names.
         This is separate from the Zarr attributes and can be used for quick inspection or compatibility with other tools.
+        The values are merged into the existing file, which is replaced atomically.
 
         Args:
             meta: additional metadata to include in the YAML file, as a dictionary of key-value pairs.
             This can be used to add custom metadata fields beyond the standard control and readout information.
         """
-        metadata_path = self.root / "metadata.yaml"
-        # FIX: was silently skipping without any indication; now emits a warning
-        if metadata_path.exists() and not self.overwrite:
-            warnings.warn(f"Metadata file already exists at {metadata_path} and overwrite=False; skipping write.")
-            return
-
         metadata = {"tags": self.tags}
         if self.schema is not None:
             metadata |= self.schema.meta
         if meta:
             metadata |= meta  # Merge additional metadata if provided
-
-        metadata_path.write_text(yaml.safe_dump(serialize(metadata), sort_keys=False))
+        # merged into the existing file (keeps started, ...), whatever overwrite is
+        _meta.update_yaml(self.root / "metadata.yaml", serialize(metadata))
 
 
     def write_metadata(self, meta: dict = None):
@@ -584,27 +664,61 @@ class ZarrWriter:
         self.write_yaml(meta)  # Also write a human-readable YAML manifest
 
 
-    def add_array(self, name: str, value: np.ndarray | list, meta: dict[str] = None):
-        """Add a new array to the vault after initialization. Useful for adding derived datasets."""
+    def finish(self, status: str = "completed", meta: dict = None):
+        """Record how the run ended, in metadata.yaml and the group attributes. Never touches the arrays.
+
+        Adds status, finished (timezone-aware ISO 8601) and duration_s (from started) to *meta*,
+        then merges everything like write_metadata().
+
+        Args:
+            status: "completed", "stopped", "error" or "interrupted" (ValueError otherwise).
+            meta: further metadata to record, e.g. {"points_written": 1200}.
+        """
+        _meta.check_status(status)
+        finished = _meta.now().isoformat()
+        end = {"status": status, "finished": finished}
+        duration = _meta.seconds_between(self._started, finished)
+        if duration is not None:
+            end["duration_s"] = round(duration, 3)
+        self.write_metadata((meta or {}) | end)
+
+
+    def add_array(self, name: str, value: np.ndarray | list, meta: dict[str] = None,
+                  dims: Optional[list[str]] = None):
+        """Add a new array to the vault after initialization. Useful for adding derived datasets.
+
+        Args:
+            dims: dimension names, one per axis, used by xarray. An array whose single dim has its
+                own name (dims=[name]) becomes a coordinate. Default "{name}.dim0", "{name}.dim1", ...
+        """
         if name in self.vault and not self.overwrite:
             raise KeyError(f"Dataset '{name}' already exists")
 
         value = np.asarray(value)
+        dims = list(dims) if dims is not None else _dims.generic_dims(name, value.ndim)
+        if len(dims) != value.ndim:
+            raise ValueError(f"array '{name}' has {value.ndim} dims, got dims={dims}")
 
         arr = self.vault.create_array(
             name=name,
             shape=value.shape,
             dtype=value.dtype,
+            dimension_names=dims,
             overwrite=self.overwrite,
             attributes=meta
         )
-        arr[:] = value
+        arr[...] = value
 
 
-    def dump(self, data: dict, meta: dict = None):
+    def dump(self, data: dict, meta: dict = None, dims: Optional[dict[str, list[str]]] = None):
+        """Write arrays and group attributes in one go (schemaless writing).
+
+        Args:
+            dims: optional {array name: dimension names}; see add_array.
+        """
         self.vault.attrs.update(meta or {})
         for key, value in data.items():
-            self.add_array(name=key, value=value)
+            self.add_array(name=key, value=value, dims=(dims or {}).get(key))
 
 
 @dataclass
@@ -654,7 +768,8 @@ class StreamingWriter:
 
     Arrays start at size 0 and grow along the time axis with each call to
     append(). Samples are buffered in memory and flushed to disk in batches
-    of chunk_size to minimise the number of resize operations.
+    of chunk_size (or sooner, once max_buffer_bytes are buffered) to minimise
+    the number of resize operations.
 
     A '_time' array is always written alongside the data, storing Unix
     timestamps (float64) for each sample.
@@ -662,32 +777,45 @@ class StreamingWriter:
     Args:
         root:        directory for vault.zarr and metadata.yaml
         readouts:    dict mapping readout name to either its trailing shape
-                     (() for scalars, (N,) for traces, (H, W) for images) or a
-                     ReadoutSpecs, which also records unit, contains and
-                     trailing_dims (see ReadoutSpecs). A ReadoutSpecs name must
-                     match its key. Both forms can be mixed.
+                     (() for scalars, (N,) for traces, (H, W) for images, 3-D
+                     for volumes, 4-D for arrays) or a
+                     ReadoutSpecs, which also records unit and trailing_dims
+                     (see ReadoutSpecs). A ReadoutSpecs name must match its key.
+                     Both forms can be mixed.
                      Example: {"lockin_X": (), "S21": ReadoutSpecs("S21", DataKind.TRACE,
                                shape=(1601,), unit="dBm",
-                               trailing_dims=[{"name": "freq", "unit": "Hz", "values": freqs}])}
+                               trailing_dims=[TrailingDim("freq", unit="Hz", values=freqs)])}
         chunk_size:  number of samples per chunk along the time axis.
                      Also the buffer size — flush() is called automatically
-                     once this many samples have been buffered.
+                     once this many samples have been buffered. Readouts
+                     larger than MAX_CHUNK_BYTES per sample are chunked one
+                     sample at a time and inside the sample instead.
+        max_buffer_bytes: flush() is also called once the buffered samples
+                     take this many bytes (default 256 MB), so large readouts
+                     such as volumes are not held chunk_size at a time.
         dtype:       numpy dtype for all data arrays (default "float32").
-        tags:        free-form tags written to metadata on close().
+        tags:        free-form tags, written to metadata at init and on close().
         overwrite:   if True, an existing vault at root will be overwritten.
+        meta:        metadata known at start (sample, operator, ...), written to
+                     metadata.yaml and the group attributes at init together with
+                     "started", "tags" and "readouts". close() adds the end.
     """
 
     root: str | Path
     readouts: dict[str, tuple | ReadoutSpecs]
     chunk_size: int = 256
+    max_buffer_bytes: int = 256 * 1024 * 1024
     dtype: str = "float32"
     tags: list[str] = field(default_factory=list)
     overwrite: bool = False
+    meta: Optional[dict] = None
 
     _count: int = field(init=False, default=0)
+    _started: Optional[str] = field(init=False, default=None)
     _buf_time: list = field(init=False, default_factory=list)
     _buf_data: dict = field(init=False, default_factory=dict)
     _trailing: dict = field(init=False, default_factory=dict)
+    _buf_bytes: int = field(init=False, default=0)
 
     def __post_init__(self):
         for name, r in self.readouts.items():
@@ -697,6 +825,7 @@ class StreamingWriter:
             name: tuple(r.shape or ()) if isinstance(r, ReadoutSpecs) else tuple(r)
             for name, r in self.readouts.items()
         }
+        kinds = {name: _dims.readout_kind(len(t)) for name, t in self._trailing.items()}  # >4-D raises
 
         self.root = Path(self.root)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -709,42 +838,59 @@ class StreamingWriter:
             shape=(0,),
             chunks=(self.chunk_size,),
             dtype="float64",
+            dimension_names=[_dims.TIME_DIM],
+            attributes={"units": _dims.TIME_UNITS},
             overwrite=self.overwrite,
         )
 
         manifest = []
+        itemsize = np.dtype(self.dtype).itemsize
         for name, trailing in self._trailing.items():
+            spec = self.readouts[name]
+            inner = _split_readout(trailing, itemsize)
             self.vault.create_array(
                 name=name,
                 shape=(0,) + trailing,
-                chunks=(self.chunk_size,) + trailing,
+                chunks=(self.chunk_size,) + trailing if inner is None else (1,) + inner,
                 dtype=self.dtype,
+                dimension_names=_readout_dims(name, spec, [_dims.TIME_DIM], len(trailing)),
+                attributes=_dims.array_attrs(getattr(spec, "unit", None), "_time"),
                 overwrite=self.overwrite,
             )
-            spec = self.readouts[name]
             if isinstance(spec, ReadoutSpecs):
                 _write_trailing_coords(self.vault, spec, self.overwrite)
                 manifest.append(_readout_manifest(spec))
             else:
                 manifest.append({
-                    "name": name, "kind": ("scalar", "trace", "image")[min(len(trailing), 2)],
-                    "shape": list(trailing), "unit": None, "contains": None, "trailing_dims": [],
+                    "name": name, "kind": kinds[name],
+                    "shape": list(trailing), "unit": None, "trailing_dims": [],
                 })
-        self.vault.attrs["zarro"] = {"version": 2, "kind": "monitor", "axes": [], "readouts": manifest}
+
+        # start metadata, after the arrays exist (creating them fails on an existing vault
+        # without overwrite, and then nothing of that run is touched); a new monitor starts afresh
+        meta = dict(self.meta or {})
+        self._started = str(meta.get("started") or _meta.now().isoformat())
+        start = serialize({"started": self._started, "tags": self.tags,
+                           "readouts": {k: list(v) for k, v in self._trailing.items()}} | meta)
+        _meta.update_yaml(self.root / "metadata.yaml", start, replace=True)
+        self.vault.attrs.put(start | {"zarro": {"version": 2, "kind": "monitor", "axes": [], "readouts": manifest}})
 
     def append(self, data: dict, timestamp: float = None):
-        """Buffer one sample. Flushes to disk automatically when chunk_size is reached.
+        """Buffer one sample. Flushes to disk automatically when chunk_size samples or
+        max_buffer_bytes are buffered.
 
         Args:
-            data:      dict mapping readout name to value (scalar, 1-D, or 2-D array).
+            data:      dict mapping readout name to value (scalar or 1-D to 4-D array).
             timestamp: Unix timestamp for this sample. Defaults to datetime.now().
         """
         if timestamp is None:
             timestamp = datetime.now().timestamp()
         self._buf_time.append(timestamp)
         for name, value in data.items():
-            self._buf_data[name].append(np.asarray(value, dtype=self.dtype))
-        if len(self._buf_time) >= self.chunk_size:
+            sample = np.asarray(value, dtype=self.dtype)
+            self._buf_data[name].append(sample)
+            self._buf_bytes += sample.nbytes
+        if len(self._buf_time) >= self.chunk_size or self._buf_bytes >= self.max_buffer_bytes:
             self.flush()
 
     def flush(self):
@@ -766,19 +912,23 @@ class StreamingWriter:
             arr[n_old:n_total] = np.stack(samples)
 
         self._count = n_total
+        self._buf_bytes = 0
         self._buf_time = []
         self._buf_data = {name: [] for name in self.readouts}
 
-    def close(self, meta: dict = None):
-        """Flush remaining buffered samples and write metadata.
+    def close(self, meta: dict = None, *, status: str = "completed"):
+        """Flush remaining buffered samples and record the end of the run.
 
-        Writes Zarr group attributes (JSON) and a metadata.yaml file,
-        consistent with the convention used by ZarrWriter.
+        Merges into the Zarr group attributes (JSON) and metadata.yaml, consistent
+        with ZarrWriter.finish(): status, finished, duration_s and count are added.
 
         Args:
-            meta: additional key-value pairs to include in the metadata.
+            meta:   additional key-value pairs to include in the metadata.
+            status: "completed" (default), "stopped", "error" or "interrupted".
         """
+        _meta.check_status(status)
         self.flush()
+        finished = _meta.now().isoformat()
         metadata = {
             "date":     datetime.now().isoformat(),
             "count":    self._count,
@@ -787,6 +937,10 @@ class StreamingWriter:
         }
         if meta:
             metadata |= meta
+        metadata |= {"status": status, "finished": finished}
+        duration = _meta.seconds_between(self._started, finished)
+        if duration is not None:
+            metadata["duration_s"] = round(duration, 3)
         metadata = serialize(metadata)
         self.vault.attrs.update(metadata)
-        (self.root / "metadata.yaml").write_text(yaml.safe_dump(metadata, sort_keys=False))
+        _meta.update_yaml(self.root / "metadata.yaml", metadata)
